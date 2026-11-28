@@ -90,6 +90,7 @@ export const DEFAULT_PRESET = {
              doubleChance: 0.12, doubleGapS: [0.06, 0.12],    // now and then a second blink right after the first
              gazeGuardS: 0.05,                               // no blink starts during a gaze jump (nor this long after it), no gaze jump starts during a blink
              halfChance: 0, halfDepth: [0.5, 0.65],          // (lifelike, off) share of automatic blinks that close only to halfDepth
+             ibiCV: 0,                                       // (lf_iriscode, off) > 0: log-normal intervals with this CV around the same mean (0.8 = human-like; see blinkDrawLogN)
              gazeDipDeg: 0, browDip: 0 },                    // (lifelike, off) the eyes dip this many degrees at a full blink (try 1.5); browUp drops by browDip control units (a model with browUp)
     eyes: { enabled: false,                          // (lifelike) the eye model below for the idle gaze too; a gaze target (setGazeTarget, a layer) always uses it. Degrees via GAZE_CAL
             hold: 1, holdBase: 0,                    // share of the head's motion (sway, nods, layers) / of the base turn (setPose, drag) the eyes cancel to stay on their target
@@ -135,6 +136,9 @@ export const RENDER_DEFAULTS = {
   catchlights: null,       // eye glints: true / {} = on with CATCHLIGHT_DEFAULTS, or an object overriding them
   relight: null,           // reserved (ROADMAP 4.5: not adopted, see spikes/lf_render/LOG.md)
   post: null,              // portrait finish: "portrait" (= PORTRAIT_POST) or an object { vignette, grain, plate, shadow }
+  lookNorm: true,          // (default on since 2026-11-29) speech shapes' colour / opacity terms combined as a blend, not a sum (spikes/lf_lipcap): true = the speech controls, or a list of control
+                           // names. Their colour / opacity weights are scaled by max(1, max |w|) / max(1, sum |w|): exact no-op with one shape active or weights summing <= 1;
+                           // at ah 1 + wide 1 each term counts half (the summed terms tore the lips). Motion stays a sum.
   detail: true             // screen-space detail pass (spikes/lf_postfx2), ON by default: true / {} = DETAIL_DEFAULTS, or an object overriding them; null / false = off (the old look)
 };
 // The detail pass: the splats are drawn into a texture, then ONE pass resolves it to the canvas with FidelityFX CAS sharpening (MIT) and a fine mid-tone luma grain.
@@ -176,6 +180,10 @@ function readRender(base, add) {                                 // merge, then 
   r.detail = readDetail(r.detail);
   return r;
 }
+export function lookNormFactor(w, idx) {                          // render.lookNorm: the factor for the colour / opacity weights of the controls idx (pure, tested)
+  let s = 0, m = 0; for (const k of idx) { const a = Math.abs(w[k] || 0); s += a; if (a > m) m = a; } return s > 1 && s > m ? Math.max(1, m) / s : 1;
+}
+function applyLookNorm(wc, wo, idx, f) { if (f !== 1) for (const k of idx) { if (k < wc.length) wc[k] *= f; if (k < wo.length) wo[k] *= f; } }
 export function readDetail(d) {                                   // render.detail -> null (off) or the full options (pure, tested): true / {} = DETAIL_DEFAULTS
   if (d === true) d = {}; if (!d || typeof d !== "object") return null; const r = mergeDeep(DETAIL_DEFAULTS, d);
   r.sharpen = Math.min(1, Math.max(0, +r.sharpen || 0)); r.grain = Math.max(0, +r.grain || 0); if (r.upscale !== "bilinear") r.upscale = "fsr1"; return r;
@@ -361,6 +369,22 @@ bool evalSplat(int i, out vec2 ctr, out vec2 maj, out vec2 mnr, out vec4 col) {
   return true;
 }`;
 const GLSL_HEAD = "#version 300 es\nprecision highp float; precision highp int; precision highp sampler2D;\n";
+// ---- persona morph (opt-in, options.morphUrl / options.morphModel; spikes/lf_morph). Two models with the SAME rows (a morph pair from
+// lf_morph/scripts/pairbuild.py: two personas trained from one template) are drawn as one: every value the shader reads (position, head weight, covariance,
+// opacity, colour, SH, motion / colour / opacity coefficients) is mix(A, B, uMorph). Only the source of a pair's programs changes; every other model compiles
+// the shaders as before. The sort works on blended copies of the positions, opacities and motion (morphSortData), refreshed when the morph changes.
+export function morphShader(src) {
+  return src.replace("ivec2 tx(int t) { return ivec2(t & 2047, t >> 11); }", "$& uniform sampler2D tGeoB, tSHB, tMotB, tLookB; uniform float uMorph;\n" +
+    "vec4 MF(sampler2D a, sampler2D b, ivec2 p, int l) { return mix(texelFetch(a, p, l), texelFetch(b, p, l), uMorph); }")
+    .replace(/texelFetch\((tGeo|tSH|tMot|tLook), /g, "MF($1, $1B, ");
+}
+// sort inputs at morph t: A's own arrays at t = 0, B's at t = 1 (so both ends sort exactly as the single model), a lerp between.
+// A, B: { mean, hw (or null), op, mot, oc } (floats); fixed: rows with no colour / opacity control term in A and B.
+export function morphSortData(A, B, t, fixed) {
+  const n = A.op.length, pick = t <= 0 ? A : t >= 1 ? B : null, L = (a, b) => { if (pick) return pick === A ? a : b; const o = new Float32Array(a.length); for (let i = 0; i < a.length; i++) o[i] = a[i] + t * (b[i] - a[i]); return o; };
+  const op = L(A.op, B.op), alpha0 = new Float64Array(n); for (let i = 0; i < n; i++) alpha0[i] = 1 / (1 + Math.exp(-op[i]));
+  return { mean: L(A.mean, B.mean), hw: A.hw && B.hw ? L(A.hw, B.hw) : A.hw || B.hw, op, alpha0, fixedLook: fixed, motH: null, motF: L(A.mot, B.mot), ocH: null, ocF: L(A.oc, B.oc) };
+}
 const SPLAT_OUT = `void splat(vec2 ctr, vec2 maj, vec2 mnr, vec4 col) {
   vec2 px = aQuad.x * maj + aQuad.y * mnr;
   gl_Position = vec4(ctr + vec2(px.x * 2.0 / uVp.x, -px.y * 2.0 / uVp.y), 0.0, 1.0); vColor = col / 255.0; vPos = aQuad;
@@ -534,12 +558,15 @@ function makeSource(src, opts) {
   if (typeof HTMLMediaElement !== "undefined" && src instanceof HTMLMediaElement) {
     el = src; tapped = elementTaps.get(el);
     if (!tapped) {
-      const c = audioContextFor(), s = c.createMediaElementSource(el); let d = null;
-      try { d = c.createDelay(1); d.delayTime.value = 0; s.connect(d); d.connect(c.destination); } catch (e) { d = null; s.connect(c.destination); }
-      tapped = { ctx: c, node: s, delay: d }; elementTaps.set(el, tapped);
+      const c = audioContextFor(), s = c.createMediaElementSource(el); let d = null, g = null;
+      try { g = c.createGain(); g.gain.value = 1; g.connect(c.destination); } catch (e) { g = null; }   // output gain (lf_duplex: barge-in ducking), AFTER the analyser tap
+      const out = g || c.destination;
+      try { d = c.createDelay(1); d.delayTime.value = 0; s.connect(d); d.connect(out); } catch (e) { d = null; s.connect(out); }
+      tapped = { ctx: c, node: s, delay: d, gain: g }; elementTaps.set(el, tapped);
     }
     ctx = tapped.ctx; node = tapped.node;
     if (tapped.delay) { delay = want === null ? 0 : want; tapped.delay.delayTime.value = delay; }
+    if (tapped.gain) { try { tapped.gain.gain.cancelScheduledValues(0); } catch (e) { /* */ } tapped.gain.gain.value = 1; }   // a new attach starts at full gain
     const resume = () => { if (ctx.state === "suspended") ctx.resume().catch(() => {}); }; el.addEventListener("play", resume); resume();
   } else if (src && src.context && typeof src.connect === "function") { node = src; ctx = src.context; }
   else throw fail("audio", "attachAudio needs an HTMLAudioElement / HTMLVideoElement or a Web Audio node.");
@@ -550,6 +577,7 @@ function makeSource(src, opts) {
   return {
     el, node, ctx, analyser, buf: new Float32Array(analyser.fftSize), sr: ctx.sampleRate, lead, fixedLookahead: !!(opts && opts.fixedLookahead),
     setLookahead(s) { if (el && tapped.delay) { delay = clamp(+s || 0, 0, 1); tapped.delay.delayTime.value = delay; } },   // media elements only: the length of the delay line
+    outGain: el && tapped.gain ? tapped.gain : null,                 // media elements only: the output gain (the analyser taps before it); Web Audio nodes: the caller's routing
     playing: () => (el ? !el.paused && !el.ended : ctx.state === "running"),
     // time of the sound that is audible now, in the clip's own time: the audio clock minus everything between the clock and the ear
     mediaTime() { return el ? el.currentTime - lead() : ctx.currentTime - lead() - (startTime || 0); },
@@ -631,6 +659,18 @@ function readBlinkSweep(hdr, controlNames, Km) {
   return k >= 0 && k < Km && eyes && soft > 0 && Number.isFinite(mot) ? { k, eyes, soft, mot } : null;
 }
 const blinkDraw = (v, d, rand) => (Array.isArray(v) ? v[0] + (v[1] - v[0]) * rand() : typeof v === "number" ? v : d);
+// (lf_iriscode) B.ibiCV > 0 (opt-in, default 0 = the uniform draw above): blink intervals log-normal with the same mean as the [lo, hi] range and this
+// coefficient of variation, kept within [0.15, 4] x the mean. People's spontaneous inter-blink intervals are log-normal and strongly right-skewed (short
+// runs and >10 s gaps); a uniform 2-6 s draw (CV 0.29) reads as a metronome over a minute of idle.
+const logNFix = new Map();                                         // cv -> scale that keeps the clamped draw's mean at m
+function blinkDrawLogN(v, d, rand, cv) {
+  const m = Array.isArray(v) ? (v[0] + v[1]) / 2 : typeof v === "number" ? v : d, s2 = Math.log(1 + cv * cv), sd = Math.sqrt(s2);
+  let k = logNFix.get(cv);
+  if (k === undefined) { let a = 0; const N = 4000; for (let i = 0; i < N; i++) { const u = (i + 0.5) / N, z = Math.SQRT2 * erfInv(2 * u - 1); a += clamp(Math.exp(sd * z - s2 / 2), 0.15, 4); } k = N / a; logNFix.set(cv, k); }
+  const u1 = Math.max(1e-9, rand()), u2 = rand(), z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  return clamp(k * m * Math.exp(sd * z - s2 / 2), 0.15 * m, 4 * m);
+}
+function erfInv(x) { const a = 0.147, l = Math.log(1 - x * x), t = 2 / (Math.PI * a) + l / 2; return Math.sign(x) * Math.sqrt(Math.sqrt(t * t - l / a) - t); }
 // Lifelike additions (spikes/lf_core; all off by default, the random stream is unchanged unless used): B.halfChance (0) of an automatic blink being a half blink
 // closing to B.halfDepth ([0.5, 0.65]); trigger(kind, o) starts a blink as soon as the running one has ended, whatever the interval and the gaze guard:
 // "full" (drawn as an automatic one), "half" (depth o.depth or halfDepth), "long" (~0.6 s: close 0.13, shut 0.27, open 0.2; "got it"); o.closeS / holdS / openS
@@ -645,7 +685,7 @@ function makeBlinker(rand = Math.random, first = 2) {
     state: () => ({ ...b }),
     trigger(kind = "full", o = {}) { b.trig = { kind: ["full", "half", "long"].includes(kind) ? kind : "full", o: o || {} }; },
     step(t, B, ctx = {}) {
-      const interval = () => blinkDraw(ctx.speaking && ctx.faster ? B.intervalSpeakingS : B.intervalS, 4, rand);
+      const interval = () => (B.ibiCV > 0 ? blinkDrawLogN : blinkDraw)(ctx.speaking && ctx.faster ? B.intervalSpeakingS : B.intervalS, 4, rand, B.ibiCV);
       if (ctx.held) { b.held = true; b.t0 = -9; b.second = false; b.busy = false; b.trig = null; return 0; }
       if (b.held) { b.held = false; b.next = t + interval(); }
       if (b.trig && t - b.t0 > len()) {
@@ -1497,6 +1537,12 @@ async function create(canvas, options = {}) {
     const src = options.model instanceof ArrayBuffer ? new Uint8Array(options.model) : options.model instanceof Uint8Array ? options.model : await fetchModel(options.modelUrl, f => emit("progress", f));
     D = parseModel(src);
   } catch (e) { throw failWith(e); }
+  let DB = null;                                                  // (options.morphUrl / morphModel) the morph pair's B model
+  if (options.morphUrl || options.morphModel) {
+    try { const mb = options.morphModel instanceof ArrayBuffer ? new Uint8Array(options.morphModel) : options.morphModel instanceof Uint8Array ? options.morphModel : await fetchModel(options.morphUrl); DB = parseModel(mb); }
+    catch (e) { throw failWith(e); }
+    if (DB.n !== D.n || DB.Km !== D.Km || DB.Kc !== D.Kc || DB.Ko !== D.Ko) throw failWith(fail("morph", `The morph model does not pair with the model (rows ${DB.n} vs ${D.n}, controls ${DB.Km}/${DB.Kc}/${DB.Ko} vs ${D.Km}/${D.Kc}/${D.Ko}): build both with lf_morph pairbuild.`));
+  }
   const hasRig = !!D.hdr.rig, rig = Object.assign({}, D.hdr.rig || {}, options.rig || {});
   const controlNames = Array.isArray(rig.controls) ? rig.controls.slice() : [], named = hasRig && controlNames.length > 0;
   const Km = D.Km, Ks = rig.Ks || 0, Kh = rig.Kh || 0;
@@ -1504,6 +1550,7 @@ async function create(canvas, options = {}) {
   let RS = readRender(RENDER_DEFAULTS, options.render);          // render options (RENDER_DEFAULTS; all off by default except detail)
   const QEXT = clamp(+RS.quadExtent || 4, 1, 4), FSX = fsFor(QEXT), hdrAA = !!(D.hdr.antialiased || (D.hdr.render && D.hdr.render.antialiased));
   const aaOn = () => (RS.aaCompensation === "auto" ? hdrAA : !!RS.aaCompensation), shDeg = () => clamp(Math.round(+RS.shDegree), 0, 2);
+  const lookIdx = () => { const L = RS.lookNorm; if (!L || !named) return null; const ix = L === true ? [...Array(Ks).keys()] : Array.isArray(L) ? L.map(n => controlNames.indexOf(n)).filter(i => i >= 0 && i < Km) : []; return ix.length > 1 ? ix : null; };
   const restOf = j => (rig.rest && Number.isFinite(rig.rest[j]) ? rig.rest[j] : 0);   // a control appended by the finish (browUp, breath, ...) may have no rest entry: 0
 
   // ---- GL setup. Two renderers draw the same picture: "gpu" (default: the model is evaluated in the vertex shader, the CPU only sorts) and "cpu"
@@ -1517,7 +1564,8 @@ async function create(canvas, options = {}) {
   const fixedLook = new Uint8Array(nG), alpha0 = new Float64Array(nG);
   // evaluation shortcuts that do not change a single bit of the result: (1) only the coefficients whose weight is not zero this frame are looped over (at rest that is the gaze pair, in speech two
   // to four of nine); (2) Gaussians whose colour and opacity do not depend on any control (9 in 10) skip those loops and use an opacity computed once.
-  for (let i = 0; i < nG; i++) { let z = 1; for (let k = 0, o = i * D.Ko; k < D.Ko; k++) if (D.oc[o + k] !== 0) { z = 0; break; } if (z) for (let k = 0, o = i * D.Kc * 3, e = o + D.Kc * 3; o < e; o++) if (D.cc[o] !== 0) { z = 0; break; } fixedLook[i] = z; alpha0[i] = 1 / (1 + Math.exp(-D.op[i])); }
+  for (let i = 0; i < nG; i++) { let z = 1; for (let k = 0, o = i * D.Ko; k < D.Ko; k++) if (D.oc[o + k] !== 0) { z = 0; break; } if (z) for (let k = 0, o = i * D.Kc * 3, e = o + D.Kc * 3; o < e; o++) if (D.cc[o] !== 0) { z = 0; break; } if (z && DB) { for (let k = 0, o = i * DB.Ko; k < DB.Ko; k++) if (DB.oc[o + k] !== 0) { z = 0; break; } if (z) for (let k = 0, o = i * DB.Kc * 3, e = o + DB.Kc * 3; o < e; o++) if (DB.cc[o] !== 0) { z = 0; break; } }
+    fixedLook[i] = z; alpha0[i] = 1 / (1 + Math.exp(-D.op[i])); }
   const PUPILS = BS ? findPupils(D, BS, alpha0, controlNames.indexOf("gazeX"), Km) : null;
   // controls whose trained track column is flat (max - min < 1e-6: e.g. TRAIN's expression controls in a base-only finish view) but that DO move something
   // (a non-zero motion, colour or opacity column): their range falls back to [0, 1] below instead of [lo, lo] (which pinned them). Found here, before the GPU
@@ -1583,13 +1631,13 @@ async function create(canvas, options = {}) {
     if (!(Km <= 64 && Kl <= 64) || !D.rest || D.rest.length !== nG * 24) return null;
     const rows = t => Math.max(1, Math.ceil(t / TW));
     const rowM = new Int32Array(nG).fill(-1), rowL = new Int32Array(nG).fill(-1); let nm = 0, nl = 0;
-    for (let i = 0; i < nG; i++) { for (let o = i * Km * 3, e = o + Km * 3; o < e; o++) if (D.mot[o] !== 0) { rowM[i] = nm++; break; } if (!fixedLook[i]) rowL[i] = nl++; }
+    for (let i = 0; i < nG; i++) { for (let o = i * Km * 3, e = o + Km * 3; o < e; o++) if (D.mot[o] !== 0 || (DB && DB.mot[o] !== 0)) { rowM[i] = nm++; break; } if (!fixedLook[i]) rowL[i] = nl++; }
     if (Math.max(rows(nG * 6), rows(nG * 4), rows(nm * Km), rows(nl * Kl)) > maxRows) return null;
     const textures = [];
     let pre = null;                                              // the evaluation pre-pass: needs float render targets (EXT_color_buffer_float)
     if (options.gpuPrepass !== false && gl.getExtension("EXT_color_buffer_float")) {
       try {
-        const Pe = link(VS_EVAL, FS_EVAL), Ps = link(VS_SPLAT, FSX), h = rows(nG), fbo = gl.createFramebuffer(), outs = [];
+        const Pe = link(VS_EVAL, DB ? morphShader(FS_EVAL) : FS_EVAL), Ps = link(VS_SPLAT, FSX), h = rows(nG), fbo = gl.createFramebuffer(), outs = [];
         for (const unit of [4, 5]) { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); textures.push(t); outs.push(t);
           for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
           gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, TW, h); }
@@ -1606,38 +1654,45 @@ async function create(canvas, options = {}) {
       for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, half ? gl.RGBA16F : gl.RGBA32F, TW, data.length / 4 / TW, 0, gl.RGBA, half ? gl.HALF_FLOAT : gl.FLOAT, data);
     };
-    const hw = head ? head.hw : null, geo = buf(false, nG * 4), { mean, cov, op, dc } = D;
+    const MS = DB ? { A: { mean: D.mean, hw: head ? head.hw : null, op: D.op, mot: D.mot, oc: D.oc }, B: { mean: DB.mean, hw: DB.hw || (head ? head.hw : null), op: DB.op, mot: DB.mot, oc: DB.oc } } : null;   // (morph) float copies for the sort
+    const upTex = (D, H16, hw, u0) => {                              // the four model textures of D on units u0 .. u0 + 3 (u0 = 8: the morph pair's B)
+    const geo = buf(false, nG * 4), { mean, cov, op, dc } = D;
     for (let i = 0; i < nG; i++) {
       const g0 = IX(0, i, nG, 4) * 4, g1 = IX(1, i, nG, 4) * 4, g2 = IX(2, i, nG, 4) * 4, g3 = IX(3, i, nG, 4) * 4, i3 = i * 3, i6 = i * 6;
       geo[g0] = mean[i3]; geo[g0 + 1] = mean[i3 + 1]; geo[g0 + 2] = mean[i3 + 2]; geo[g0 + 3] = hw ? hw[i] : 0;
       geo[g1] = cov[i6]; geo[g1 + 1] = cov[i6 + 1]; geo[g1 + 2] = cov[i6 + 2]; geo[g1 + 3] = cov[i6 + 3]; geo[g2] = cov[i6 + 4]; geo[g2 + 1] = cov[i6 + 5]; geo[g2 + 2] = op[i]; geo[g2 + 3] = rowL[i];
       geo[g3] = dc[i3]; geo[g3 + 1] = dc[i3 + 1]; geo[g3 + 2] = dc[i3 + 2]; geo[g3 + 3] = rowM[i];
     }
-    upload(0, false, geo);
+    upload(u0, false, geo);
     const shH = !!H16.rest, sh = buf(shH, nG * 6), rs = shH ? H16.rest : D.rest;   // half floats in the file go up as they are
     for (let i = 0; i < nG; i++) for (let j = 0; j < 6; j++) { const o = IX(j, i, nG, 6) * 4, s = i * 24 + j * 4; sh[o] = rs[s]; sh[o + 1] = rs[s + 1]; sh[o + 2] = rs[s + 2]; sh[o + 3] = rs[s + 3]; }
-    upload(1, shH, sh);
+    upload(u0 + 1, shH, sh);
     const mH = !!H16.mot, mt = buf(mH, nm * Km), ms = mH ? H16.mot : D.mot;
     for (let i = 0; i < nG; i++) { const r = rowM[i]; if (r >= 0) for (let k = 0; k < Km; k++) { const o = IX(k, r, nm, Km) * 4, p = (i * Km + k) * 3; mt[o] = ms[p]; mt[o + 1] = ms[p + 1]; mt[o + 2] = ms[p + 2]; } }
-    upload(2, mH, mt);
+    upload(u0 + 2, mH, mt);
     const lH = !!(H16.cc && H16.oc), lk = buf(lH, nl * Kl), cs = lH ? H16.cc : D.cc, os = lH ? H16.oc : D.oc;
     for (let i = 0; i < nG; i++) { const r = rowL[i]; if (r < 0) continue;
       for (let k = 0; k < Kc; k++) { const o = IX(k, r, nl, Kl) * 4, p = (i * Kc + k) * 3; lk[o] = cs[p]; lk[o + 1] = cs[p + 1]; lk[o + 2] = cs[p + 2]; }
       for (let k = 0; k < Ko; k++) lk[IX(k, r, nl, Kl) * 4 + 3] = os[i * Ko + k]; }
-    upload(3, lH, lk);
-    const Pg = pre ? pre.Pe : link(VS_GPU, FSX);                   // the program that evaluates the Gaussians
+    upload(u0 + 3, lH, lk);
+    return mH; };
+    const mH = upTex(D, H16, head ? head.hw : null, 0);
+    if (DB) upTex(DB, DB.h16 || {}, DB.hw || (head ? head.hw : null), 8);
+    const hw = head ? head.hw : null, { mean, op } = D;
+    const Pg = pre ? pre.Pe : link(DB ? morphShader(VS_GPU) : VS_GPU, FSX);                   // the program that evaluates the Gaussians
     gl.useProgram(Pg); const U = {};
-    for (const n of ["uView", "uFocal", "uViewport", "uPP", "tGeo", "tSH", "tMot", "tLook", "uKm", "uKl", "uHead", "uHwField", "uWm", "uWc", "uWo", "uHQ", "uPiv", "uZf", "uCam", "uVp", "uN", "uNg", "uNm", "uNl", "uBk", "uBw", "uBs", "uBm", "uBe", "uAA", "uShDeg", "uShC"]) U[n] = gl.getUniformLocation(Pg, n);
+    for (const n of ["uView", "uFocal", "uViewport", "uPP", "tGeo", "tSH", "tMot", "tLook", "uKm", "uKl", "uHead", "uHwField", "uWm", "uWc", "uWo", "uHQ", "uPiv", "uZf", "uCam", "uVp", "uN", "uNg", "uNm", "uNl", "uBk", "uBw", "uBs", "uBm", "uBe", "uAA", "uShDeg", "uShC", "tGeoB", "tSHB", "tMotB", "tLookB", "uMorph"]) U[n] = gl.getUniformLocation(Pg, n);
     gl.uniform1i(U.uShDeg, 2); gl.uniform1i(U.uAA, 0); gl.uniform4f(U.uShC, 0, 0, 0, 0);
     gl.uniform1i(U.uBk, BS ? BS.k : -1); gl.uniform1f(U.uBw, 0); if (BS) { gl.uniform1f(U.uBs, BS.soft); gl.uniform1f(U.uBm, BS.mot); gl.uniform3fv(U.uBe, new Float32Array(BS.eyes.flat())); }
     gl.uniform1i(U.tGeo, 0); gl.uniform1i(U.tSH, 1); gl.uniform1i(U.tMot, 2); gl.uniform1i(U.tLook, 3); gl.uniform1i(U.uKm, Km); gl.uniform1i(U.uKl, Kl); gl.uniform1i(U.uN, nG); gl.uniform1i(U.uNg, nG); gl.uniform1i(U.uNm, nm); gl.uniform1i(U.uNl, nl);
+    if (DB) { gl.uniform1i(U.tGeoB, 8); gl.uniform1i(U.tSHB, 9); gl.uniform1i(U.tMotB, 10); gl.uniform1i(U.tLookB, 11); gl.uniform1f(U.uMorph, 0); }
     gl.uniform1i(U.uHead, head ? 1 : 0); gl.uniform1i(U.uHwField, D.hw ? 1 : 0); if (head) gl.uniform3fv(U.uPiv, head.piv);
     const va = gl.createVertexArray(); gl.bindVertexArray(va); gl.bindBuffer(gl.ARRAY_BUFFER, qb); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     const ob = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ob); gl.bufferData(gl.ARRAY_BUFFER, nG * 4, gl.DYNAMIC_DRAW);   // the depth order: one Gaussian index per instance
     gl.enableVertexAttribArray(1); gl.vertexAttribIPointer(1, 1, gl.UNSIGNED_INT, 4, 0); gl.vertexAttribDivisor(1, 1); gl.bindVertexArray(null);
     const SS = { n: nG, Km, Ko, mean, hw, op, fixedLook, alpha0, motH: mH ? H16.mot : null, motF: mH ? null : D.mot, ocH: H16.oc || null, ocF: H16.oc ? null : D.oc, H: halfTable(), bs: BS };
     const r = { P: Pg, pre, U, vao: va, ob, textures, S: Object.assign({ counts: new Uint32Array(65536), dep: new Float32Array(nG), idx: new Int32Array(nG) }, SS), out: new Uint32Array(nG),
-      wk: null, wbuf: new Uint32Array(nG), inflight: null, queued: null, gen: 0, sortMs: 0, nMain: 0, nWorker: 0, wpad: [new Float32Array(64), new Float32Array(64), new Float32Array(64)], hq: new Float32Array(9) };
+      morph: DB ? { t: 0, A: MS.A, B: MS.B, base: SS, at: 0, timer: 0 } : null, wk: null, wbuf: new Uint32Array(nG), inflight: null, queued: null, gen: 0, sortMs: 0, nMain: 0, nWorker: 0, wpad: [new Float32Array(64), new Float32Array(64), new Float32Array(64)], hq: new Float32Array(9) };
     if (options.sortWorker !== false && typeof Worker !== "undefined" && typeof Blob !== "undefined") {
       r.wk = sortWorker(SS);
       if (r.wk) {
@@ -1645,12 +1700,13 @@ async function create(canvas, options = {}) {
         r.wk.w.onerror = () => { const f = r.inflight; r.inflight = null; if (r.wk) { r.wk.w.terminate(); URL.revokeObjectURL(r.wk.url); } r.wk = null; lastSig = null; if (!destroyed) dirty = true; };   // no worker: every frame sorts on the main thread
       }
     }
-    D.cov = D.dc = D.rest = D.cc = null; if (mH) D.mot = null; if (H16.oc) D.oc = null; D.h16 = { mot: H16.mot, oc: H16.oc };   // now on the GPU: free the main thread's copies
+    D.cov = D.dc = D.rest = D.cc = null; if (mH && !DB) D.mot = null; if (H16.oc && !DB) D.oc = null; if (DB) DB.cov = DB.dc = DB.rest = DB.cc = null; D.h16 = { mot: H16.mot, oc: H16.oc };   // now on the GPU: free the main thread's copies
     return r;
   }
   const want = options.renderer === "cpu" || options.renderer === "gpu" ? options.renderer : "auto";
   if (want !== "cpu") { try { R = gpuSetup(); } catch (e) { R = null; console.warn("OpenAvatar viewer: GPU renderer not available, using the CPU one:", e && e.message); } }
   if (!R) { try { cpuSetup(); } catch (e) { throw e.code ? failWith(e) : e; } }   // a link failure is reported as before (error event, code "webgl2")
+  if (DB && !(R && R.morph)) console.warn("OpenAvatar viewer: the morph needs the GPU renderer; showing the model only (setMorph does nothing).");
   function headCov() {
     const key = eff.yaw.toFixed(4) + "," + eff.pitch.toFixed(4) + (eff.roll ? "," + eff.roll.toFixed(4) : ""); if (key === head.key) return; head.key = key;
     const Q = head.Q, c = D.cov, o = head.covV, hw = head.hw, m00 = Q[0], m01 = Q[3], m02 = Q[6], m10 = Q[1], m11 = Q[4], m12 = Q[7], m20 = Q[2], m21 = Q[5], m22 = Q[8];
@@ -1687,7 +1743,7 @@ async function create(canvas, options = {}) {
   let rigW = hasRig ? new Float32Array(Km) : null, phase = 0;
   function evaluate(tau, cam, V, xo = NO_XO) {                  // xo (render options): { shc: camera in the head frame for the SH clamp | null, deg: SH degree, radial }
     const { n, Km: Kmm, Kc, Ko, mean, dc, op, rest, mot, cc, oc } = D, cov = head ? head.covV : D.cov, hQ = head && head.Q, hW = head && head.hw, hP = head && head.piv; if (head) headCov();
-    if (hasRig) { bm.set(rigW); bc.set(rigW.subarray(0, Math.min(Km, Kc))); bo.set(rigW.subarray(0, Math.min(Km, Ko))); }   // live rig: the same linear model, weights set at run time
+    if (hasRig) { bm.set(rigW); bc.set(rigW.subarray(0, Math.min(Km, Kc))); bo.set(rigW.subarray(0, Math.min(Km, Ko))); const li = lookIdx(); if (li) applyLookNorm(bc, bo, li, lookNormFactor(rigW, li)); }   // live rig: the same linear model, weights set at run time
     else { for (let k = 0; k < Kmm; k++) bm[k] = Math.cos(Math.PI * (k + 1) * tau); for (let k = 0; k < Kc; k++) bc[k] = Math.cos(Math.PI * (k + 1) * tau); for (let k = 0; k < Ko; k++) bo[k] = Math.cos(Math.PI * (k + 1) * tau); }
     const r2x = V[2], r2y = V[6], r2z = V[10], t2 = V[14]; let m = 0, dmin = 1e9, dmax = -1e9;
     const shc = xo.shc, g1 = xo.deg >= 1, g2 = xo.deg >= 2, rad = !!xo.radial;
@@ -1866,7 +1922,7 @@ async function create(canvas, options = {}) {
   // single pixels by 20-40 levels (working-docs/spikes/render/LOG.md). renderOnce and pages without workers sort on the main thread.
   function frameParams(tau, V, pos) {                                 // the inputs of sortSplats for this frame (copies: the worker gets them)
     let wm, wc, wo;
-    if (hasRig) { wm = Float32Array.from(rigW); const cut = K => { if (K === Km) return wm; const a = new Float32Array(K); a.set(wm.subarray(0, Math.min(K, Km))); return a; }; wc = cut(D.Kc); wo = cut(D.Ko); }
+    if (hasRig) { wm = Float32Array.from(rigW); const cut = K => { if (K === Km) return wm; const a = new Float32Array(K); a.set(wm.subarray(0, Math.min(K, Km))); return a; }; wc = cut(D.Kc); wo = cut(D.Ko); const li = lookIdx(); if (li) { const f = lookNormFactor(rigW, li); if (f !== 1) { if (wc === wm) wc = Float32Array.from(wm); if (wo === wm) wo = Float32Array.from(wm); applyLookNorm(wc, wo, li, f); } } }
     else { const cb = K => { const w = new Float32Array(K); for (let k = 0; k < K; k++) w[k] = Math.cos(Math.PI * (k + 1) * tau); return w; }; wm = cb(Km); wc = cb(D.Kc); wo = cb(D.Ko); }
     const r2 = [V[2], V[6], V[10], V[14]]; let zf = [0, 0, 0], Q = null;
     if (head) { const hQ = head.Q, hP = head.piv; Q = hQ.slice();
@@ -1885,6 +1941,7 @@ async function create(canvas, options = {}) {
     pm.fill(0); pm.set(F.wm); pc.fill(0); pc.set(F.wc); po.fill(0); po.set(F.wo);
     gl.uniform4fv(U.uWm, pm); gl.uniform4fv(U.uWc, pc); gl.uniform4fv(U.uWo, po); gl.uniform3f(U.uCam, f.pos[0], f.pos[1], f.pos[2]);
     if (BS) gl.uniform1f(U.uBw, F.wm[BS.k]);
+    if (r.morph) gl.uniform1f(U.uMorph, r.morph.t);
     if (F.Q) { r.hq.set(F.Q); gl.uniformMatrix3fv(U.uHQ, false, r.hq); gl.uniform3f(U.uZf, F.zf[0], F.zf[1], F.zf[2]); }
     if (pre) {                                                   // pre-pass: one fragment per Gaussian
       gl.bindFramebuffer(gl.FRAMEBUFFER, pre.fbo); gl.viewport(0, 0, 2048, pre.h); gl.disable(gl.BLEND); gl.bindVertexArray(pre.evao); gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -2366,6 +2423,15 @@ async function create(canvas, options = {}) {
       if (!driver) selectDriver(); if (driver) driver.attach(source); dirty = true; return api;
     },
     detachAudio() { speechCut = true; if (source) { source.detach(); source = null; } if (driver) driver.detach(); },
+    // (lf_duplex) output gain of an attached media element, e.g. to duck her voice on a barge-in: a linear ramp over rampS from the current value.
+    // The drivers' analyser taps the sound BEFORE this gain, so lip sync is unchanged while ducked. false when there is no element (a Web Audio node
+    // attached: put your own GainNode after it) or no Web Audio gain.
+    setOutputGain(g, o = {}) {
+      const G = source && source.outGain; if (!G) return false; const p = G.gain, now = source.ctx.currentTime, s = Math.max(0, +o.rampS || 0), v = clamp(+g, 0, 4);
+      if (!Number.isFinite(v)) return false; p.cancelScheduledValues(now); p.setValueAtTime(p.value, now); if (s > 0) p.linearRampToValueAtTime(v, now + s); else p.setValueAtTime(v, now); return true;
+    },
+    get outputGain() { return source && source.outGain ? source.outGain.gain.value : null; },
+    pauseAudio() { if (source && source.el) { source.el.pause(); return true; } return false; },   // (lf_duplex) pause the attached media element
     setBackground(c) { bg = c; dirty = true; },
     // ---- lifelike (spikes/lf_core/API.md). Layers: fn(ctx) each frame -> { yaw, pitch, roll (radians; or yawDeg / pitchDeg / rollDeg), zoom, controls: {name: delta},
     // gaze: {x, y} degrees | "camera" | null, blinkNow: true | "half" | "long" | {kind, ...} } (all optional, additive; the last layer's gaze wins). ctx = { t, dt, speaking,
@@ -2410,8 +2476,19 @@ async function create(canvas, options = {}) {
       const off = () => { canvas.removeEventListener("pointerdown", down); canvas.removeEventListener("pointermove", move); canvas.removeEventListener("pointerup", up); canvas.removeEventListener("pointercancel", up); canvas.removeEventListener("wheel", wheel); };
       disposers.push(off); return off;
     },
+    // (morph pair only) t = 0 shows the model, 1 the morph model, in between a per-row blend; returns the t in use, or null without a morph pair.
+    // The sort data follow at most every `sortMs` (default 50) ms while t changes, and exactly at the last call.
+    setMorph(t, o = {}) {
+      const mo = R && R.morph; if (!mo) return null; t = clamp(+t || 0, 0, 1); if (t === mo.t) return t; mo.t = t; lastSig = null; dirty = true;
+      const apply = () => { mo.timer = 0; mo.at = performance.now(); const sd = morphSortData(mo.A, mo.B, mo.t, fixedLook);
+        const S = Object.assign({}, mo.base, sd); Object.assign(R.S, sd); if (R.wk) R.wk.w.postMessage({ init: S }); };
+      const wait = Math.max(0, +(o.sortMs ?? 50)), since = performance.now() - mo.at;
+      if (since >= wait) { if (mo.timer) { clearTimeout(mo.timer); mo.timer = 0; } apply(); } else if (!mo.timer) mo.timer = setTimeout(apply, wait - since);
+      return t;
+    },
+    get morph() { return R && R.morph ? R.morph.t : null; },
     destroy() {
-      if (destroyed) return; destroyed = true; cancelAnimationFrame(raf); api.detachAudio(); while (disposers.length) disposers.pop()();
+      if (destroyed) return; if (R && R.morph && R.morph.timer) clearTimeout(R.morph.timer); destroyed = true; cancelAnimationFrame(raf); api.detachAudio(); while (disposers.length) disposers.pop()();
       if (R && R.wk) { R.wk.w.terminate(); URL.revokeObjectURL(R.wk.url); R.wk = null; }
       const ext = gl.getExtension("WEBGL_lose_context"); if (ext) ext.loseContext(); for (const k of Object.keys(handlers)) handlers[k].length = 0;
     }
@@ -2428,6 +2505,6 @@ async function create(canvas, options = {}) {
 function registerDriver(name, factory) { driverRegistry[name] = factory; }
 // a driver on its own, for tests and for pages that want the weights without a viewer: makeDriver(name, { controls, Ks, index(name), settings() })
 function makeDriver(name, env) { const f = driverRegistry[name]; if (!f) throw new Error("unknown driver " + name); return f(env); }
-export const OpenAvatarViewer = { create, RENDER_DEFAULTS, RENDER_PROFILES, DETAIL_DEFAULTS, readDetail, CATCHLIGHT_DEFAULTS, PORTRAIT_POST, catchlightPoint, GAZE_CAL, FREE_HEAD, ROLL_DEFAULT_DEG, nodCurve, wordsFromTimings, analysePcm, softLimit, registerDriver, makeDriver, makeRelease, makeBlinker, blinkSweepWeight, blinkSweepHeight, readBlinkSweep, SPEECH_RELEASE_S, SPEECH_RELEASE_MOUTH_S, followCurve, FORMAT_MAJOR, DEFAULT_PRESET, VISEME_WEIGHTS, lettersToVisemes, timingsToPhones, wordToPhones, phonesToTrack,
+export const OpenAvatarViewer = { create, RENDER_DEFAULTS, RENDER_PROFILES, DETAIL_DEFAULTS, readDetail, lookNormFactor, CATCHLIGHT_DEFAULTS, PORTRAIT_POST, catchlightPoint, GAZE_CAL, FREE_HEAD, ROLL_DEFAULT_DEG, nodCurve, wordsFromTimings, analysePcm, softLimit, registerDriver, makeDriver, makeRelease, makeBlinker, blinkSweepWeight, blinkSweepHeight, readBlinkSweep, SPEECH_RELEASE_S, SPEECH_RELEASE_MOUTH_S, followCurve, FORMAT_MAJOR, DEFAULT_PRESET, VISEME_WEIGHTS, lettersToVisemes, timingsToPhones, wordToPhones, phonesToTrack,
   setLexicon, loadLexicon, lexiconInfo };
 export default OpenAvatarViewer;

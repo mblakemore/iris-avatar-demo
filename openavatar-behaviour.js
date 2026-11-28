@@ -78,14 +78,16 @@ export function makeSmoothFollower(amax, T = 0.06, preS = 0.03) {
 
 // ------------------------------------------------------------------ pitch (F0): McLeod normalised square difference, own code
 // x: a frame of samples (any length >= 2 periods of fmin), sr: its rate. Returns { f0 (Hz, 0 = none), clarity (0..1) }.
-export function pitchMcLeod(x, sr, fmin = 70, fmax = 420, k = 0.9) {
+export function pitchMcLeod(x, sr, fmin = 70, fmax = 420, k = 0.9, scratch = null) {   // scratch: an optional reused Float64Array (>= tmax + 2)
   const n = x.length, tmin = Math.max(2, Math.floor(sr / fmax)), tmax = Math.min(Math.ceil(sr / fmin), n - 2);
   if (tmax <= tmin) return { f0: 0, clarity: 0 };
-  const nsdf = new Float64Array(tmax + 2);
+  const nsdf = scratch && scratch.length >= tmax + 2 ? scratch : new Float64Array(tmax + 2);
   let m = 0; for (let i = 0; i < n; i++) m += 2 * x[i] * x[i];
   if (m < 1e-10) return { f0: 0, clarity: 0 };
   for (let tau = 0; tau <= tmax + 1; tau++) {
-    let r = 0; for (let i = 0; i < n - tau; i++) r += x[i] * x[i + tau];
+    let r = 0, i = 0; const L = n - tau;                            // unrolled, same order of additions (bit-identical)
+    for (; i + 3 < L; i += 4) { r += x[i] * x[i + tau]; r += x[i + 1] * x[i + 1 + tau]; r += x[i + 2] * x[i + 2 + tau]; r += x[i + 3] * x[i + 3 + tau]; }
+    for (; i < L; i++) r += x[i] * x[i + tau];
     nsdf[tau] = m > 0 ? 2 * r / m : 0;
     m -= x[n - 1 - tau] * x[n - 1 - tau] + x[tau] * x[tau];      // m(tau + 1)
   }
@@ -110,21 +112,31 @@ export function pitchMcLeod(x, sr, fmin = 70, fmax = 420, k = 0.9) {
 // pcm: Float32Array mono; sr: rate; opts.timings: character timings [{char, start, end}] of the clip (optional); opts.nonSpeech: the aligner's
 // [{start, end}] (optional). Returns per-frame arrays at `hop` s plus events: accents (pitch / energy peaks), phrase ends, pauses, non-speech.
 const PUNCT = /[.,!?;:…—-]/;
-export function analyseClip(pcm, sr, opts = {}) {
+// (lf_iriscode) speed: 90 % of the time is the pitch search. It now runs only on frames loud enough to count as voiced (db > maxDb - 32; quieter
+// frames are never voiced, so every event and z-score is unchanged; their f0 / clarity read 0). The work is a generator (analyseClipSteps) so
+// analyseClipAsync can slice it or run it in a worker; analyseClip runs it straight through (same code, same numbers).
+export function analyseClip(pcm, sr, opts = {}) { const g = analyseClipSteps(pcm, sr, opts); let r = g.next(); while (!r.done) r = g.next(); return r.value; }
+export function* analyseClipSteps(pcm, sr, opts = {}, sliceFrames = 64) {
   const hop = opts.hop || 0.01, dsr = 8000, dec = Math.max(1, Math.round(sr / dsr)), rate = sr / dec;
   const ds = new Float32Array(Math.floor(pcm.length / dec));       // box-filtered downsample: enough for F0 up to 420 Hz
   for (let i = 0; i < ds.length; i++) { let s = 0; for (let j = 0; j < dec; j++) s += pcm[i * dec + j]; ds[i] = s / dec; }
   const N = Math.max(1, Math.floor(pcm.length / sr / hop)), db = new Float32Array(N), f0 = new Float32Array(N), clar = new Float32Array(N);
-  const rw = Math.round(0.03 * sr), fw = Math.round(0.04 * rate), frame = new Float32Array(fw);
+  const rw = Math.round(0.03 * sr), fw = Math.round(0.04 * rate), frame = new Float64Array(fw);   // float64: the same values (from float32), faster reads
   for (let f = 0; f < N; f++) {
     const c = Math.round((f + 0.5) * hop * sr); let e = 0, k = 0;
     for (let i = Math.max(0, c - (rw >> 1)); i < Math.min(pcm.length, c + (rw >> 1)); i++) { e += pcm[i] * pcm[i]; k++; }
     db[f] = 10 * Math.log10(k ? e / k + 1e-12 : 1e-12);
+  }
+  let maxDb = -120; for (let f = 0; f < N; f++) if (db[f] > maxDb) maxDb = db[f];   // = Math.max(-120, ...db) without the spread (long clips)
+  const nsdf = new Float64Array(Math.ceil(rate / 70) + 2);
+  for (let f = 0; f < N; f++) {
+    if (f && sliceFrames && f % sliceFrames === 0) yield f / N;
+    if (!(db[f] > maxDb - 32)) continue;                            // never voiced (see below): f0 = clarity = 0
     const cd = Math.round((f + 0.5) * hop * rate) - (fw >> 1);
     for (let i = 0; i < fw; i++) { const j = cd + i; frame[i] = j >= 0 && j < ds.length ? ds[j] : 0; }
-    const p = pitchMcLeod(frame, rate); f0[f] = p.f0; clar[f] = p.clarity;
+    const p = pitchMcLeod(frame, rate, 70, 420, 0.9, nsdf); f0[f] = p.f0; clar[f] = p.clarity;
   }
-  const maxDb = Math.max(-120, ...db), floorDb = Math.max(quant(Array.from(db), 0.05), maxDb - 60);
+  const floorDb = Math.max(quant(Array.from(db), 0.05), maxDb - 60);
   const voiced = new Uint8Array(N); for (let f = 0; f < N; f++) voiced[f] = clar[f] > 0.7 && f0[f] > 0 && db[f] > maxDb - 32 ? 1 : 0;
   // octave-jump guard: a voiced frame more than 7 semitones from the median of its voiced neighbours (+-60 ms) is dropped
   const st = new Float32Array(N); for (let f = 0; f < N; f++) st[f] = voiced[f] ? 12 * Math.log2(f0[f] / 100) : NaN;
@@ -176,10 +188,72 @@ export function analyseClip(pcm, sr, opts = {}) {
     const dur = x.end - x.start, kind = dur >= 0.45 && (vo >= 3 || pk > maxDb - 18) ? "sigh" : "breath";
     return { start: x.start, end: x.end, kind };
   });
+  return withAnalysisAt({ hop, n: N, duration: pcm.length / sr, db, f0, clarity: clar, voiced, f0z: f0zS, ez: ezS, stMedian: stMed, stSpread, dbMedian: dbMed, dbSpread, maxDb, floorDb,
+    speechStart: sStart, speechEnd: sEnd, pauses, phraseEnds, accents, nonSpeech });
+}
+// the lookup closures of an analysis (also used to rebuild one that came back from a worker as plain data)
+function withAnalysisAt(A) {
+  const N = A.n, hop = A.hop, f0zS = A.f0z, ezS = A.ez, voiced = A.voiced;
   const at = (arr, t) => { const f = clamp(t / hop, 0, N - 1), i = Math.floor(f), u = f - i; return i + 1 < N ? arr[i] * (1 - u) + arr[i + 1] * u : arr[i]; };
-  return { hop, n: N, duration: pcm.length / sr, db, f0, clarity: clar, voiced, f0z: f0zS, ez: ezS, stMedian: stMed, stSpread, dbMedian: dbMed, dbSpread, maxDb, floorDb,
-    speechStart: sStart, speechEnd: sEnd, pauses, phraseEnds, accents, nonSpeech,
-    f0zAt: t => at(f0zS, t), ezAt: t => at(ezS, t), voicedAt: t => voiced[clamp(Math.round(t / hop), 0, N - 1)] === 1 };
+  A.f0zAt = t => at(f0zS, t); A.ezAt = t => at(ezS, t); A.voicedAt = t => voiced[clamp(Math.round(t / hop), 0, N - 1)] === 1;
+  return A;
+}
+// (lf_iriscode) the same analysis off the main thread: in a module worker when the page can start one (o.worker !== false), else in slices of
+// <= o.sliceMs (default 4) between frames. Resolves to exactly what analyseClip returns. The pcm is copied, never transferred.
+let anaWorker = null, anaSeq = 0; const anaWait = new Map();
+function getAnaWorker() {
+  if (anaWorker !== null) return anaWorker || null;
+  try {
+    if (typeof Worker !== "function" || typeof window === "undefined") throw 0;
+    const w = new Worker(new URL(import.meta.url), { type: "module" });
+    w.onmessage = e => { const d = e.data || {}, q = anaWait.get(d.oaAnalysed); if (!q) return; anaWait.delete(d.oaAnalysed); d.error ? q.fail(d.error) : q.ok(withAnalysisAt(d.res)); };
+    w.onerror = ev => { anaWorker = false; for (const q of anaWait.values()) q.fallback(); anaWait.clear(); if (ev && ev.preventDefault) ev.preventDefault(); };
+    anaWorker = w;
+  } catch (e) { anaWorker = false; }
+  return anaWorker || null;
+}
+const nextTick = () => new Promise(r => (typeof MessageChannel === "function" ? (() => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); })() : setTimeout(r, 0)));
+async function analyseSliced(pcm, sr, opts, sliceMs) {
+  const g = analyseClipSteps(pcm, sr, opts, 8); let r, t0 = performance.now();
+  for (;;) { r = g.next(); if (r.done) return r.value; if (performance.now() - t0 >= sliceMs) { await nextTick(); t0 = performance.now(); } }
+}
+export function analyseClipAsync(pcm, sr, opts = {}, o = {}) {
+  const sliceMs = o.sliceMs ?? 4, plain = { hop: opts.hop, timings: opts.timings, nonSpeech: opts.nonSpeech };
+  const w = o.worker === false ? null : getAnaWorker();
+  if (!w) return analyseSliced(pcm, sr, plain, sliceMs);
+  return new Promise((ok, fail) => {
+    const id = ++anaSeq; anaWait.set(id, { ok, fail, fallback: () => analyseSliced(pcm, sr, plain, sliceMs).then(ok, fail) });
+    try { w.postMessage({ oaAnalyse: id, pcm, sr, opts: JSON.parse(JSON.stringify(plain)) }); } catch (e) { anaWait.delete(id); analyseSliced(pcm, sr, plain, sliceMs).then(ok, fail); }
+  });
+}
+// the worker side: this module loaded as a module worker answers analysis requests (and nothing else)
+if (typeof window === "undefined" && typeof self !== "undefined" && typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScope && typeof self.postMessage === "function") {
+  self.addEventListener("message", e => {
+    const d = e.data; if (!d || !d.oaAnalyse) return;
+    try { const A = analyseClip(d.pcm, d.sr, d.opts || {}); delete A.f0zAt; delete A.ezAt; delete A.voicedAt;
+      self.postMessage({ oaAnalysed: d.oaAnalyse, res: A }, [A.db.buffer, A.f0.buffer, A.clarity.buffer, A.voiced.buffer, A.f0z.buffer, A.ez.buffer]); }
+    catch (err) { self.postMessage({ oaAnalysed: d.oaAnalyse, error: String(err && err.message || err) }); }
+  });
+}
+
+// (lf_iriscode) band levels for the echo gate: 8 bands 200-4000 Hz (dB of the mean Hann-windowed power per bin), radix-2 FFT, own code
+export const ECHO_BANDS = [200, 300, 450, 650, 950, 1400, 2000, 2800, 4000];
+const fftCache = new Map();
+function fftPlan(n) {
+  let P = fftCache.get(n); if (P) return P;
+  const rev = new Uint32Array(n), bits = Math.log2(n); for (let i = 0; i < n; i++) { let r = 0; for (let b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b); rev[i] = r; }
+  const c = new Float64Array(n / 2), s = new Float64Array(n / 2); for (let i = 0; i < n / 2; i++) { c[i] = Math.cos(2 * Math.PI * i / n); s[i] = -Math.sin(2 * Math.PI * i / n); }
+  const w = new Float64Array(n); let ws = 0; for (let i = 0; i < n; i++) { w[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / n); ws += w[i] * w[i]; }
+  P = { rev, c, s, w, ws, re: new Float64Array(n), im: new Float64Array(n) }; fftCache.set(n, P); return P;
+}
+export function bandLevels(x, start, len, sr, edges = ECHO_BANDS, out = null) {   // samples x[start .. start+len) (zero outside), any rate
+  let n = 1; while (n < len) n <<= 1; const P = fftPlan(n), re = P.re, im = P.im;
+  for (let i = 0; i < n; i++) { const j = start + i, v = i < len && j >= 0 && j < x.length ? x[j] : 0; re[P.rev[i]] = v * P.w[i]; im[P.rev[i]] = 0; }
+  for (let size = 2; size <= n; size <<= 1) { const h = size >> 1, st = n / size;
+    for (let i = 0; i < n; i += size) for (let k = 0; k < h; k++) { const a = i + k, b = a + h, wr = P.c[k * st], wi = P.s[k * st], tr = re[b] * wr - im[b] * wi, ti = re[b] * wi + im[b] * wr; re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti; } }
+  const nb = edges.length - 1, o = out || new Float32Array(nb), hz = sr / n;
+  for (let b = 0; b < nb; b++) { const k0 = Math.max(1, Math.round(edges[b] / hz)), k1 = Math.max(k0 + 1, Math.round(edges[b + 1] / hz)); let e = 0; for (let k = k0; k < k1 && k < n / 2; k++) e += re[k] * re[k] + im[k] * im[k]; o[b] = 10 * Math.log10(e / (k1 - k0) / P.ws + 1e-12); }
+  return o;
 }
 
 // ------------------------------------------------------------------ LLM expression tags (section 3.6.2)
@@ -243,6 +317,24 @@ export function timingWords(timings) {
     i = j;
   }
   return out;
+}
+// HEARD TEXT (spikes/lf_duplex): how far a reply got at clip time tc (s). src = character timings [{char, start, end}] (ElevenLabs) or words
+// [{word | text, start, end}]. -> { spokenText: the words fully spoken (with the punctuation that followed them and was reached), cutWord: the word being
+// said at tc (null in a gap), heardText: spokenText + the cut word, remainingText: everything after spokenText (starts with the cut word, so spokenText
+// + " " + remainingText = the whole text), wordsSpoken, wordsTotal, complete, atS: tc }. Pure; null when there is nothing timed.
+export function heardSoFar(src, tc) {
+  if (!Array.isArray(src) || !src.length || !Number.isFinite(tc)) return null;
+  let text, W;
+  if (src[0] && "char" in src[0]) { text = src.map(c => String(c.char ?? "")).join(""); const off = []; let n = 0; for (const c of src) { off.push(n); n += String(c.char ?? "").length; } off.push(n);
+    W = timingWords(src).map(w => ({ text: w.text, start: w.start, end: w.end, a: off[w.i0], z: off[w.i1], i1: w.i1 }));
+    for (const w of W) { let k = w.i1; while (k < src.length && /^[.?!,;:)"'\u2019\u201d]$/u.test(String(src[k].char ?? "")) && +src[k].start <= tc) k++; w.zp = off[k]; } }
+  else { const ws = src.map(w => ({ text: String(w.word ?? w.text ?? "").trim(), start: +w.start, end: +w.end })).filter(w => w.text && Number.isFinite(w.start)); let n = 0; text = "";
+    W = ws.map((w, i) => { if (i) { text += " "; n++; } const a = n; text += w.text; n += w.text.length; return { ...w, end: Number.isFinite(w.end) ? w.end : w.start, a, z: n, zp: n }; }); }
+  if (!W.length) return null;
+  let k = 0; while (k < W.length && W[k].end <= tc) k++;            // W[0..k) fully spoken
+  const cut = k < W.length && W[k].start <= tc ? W[k] : null, spokenEnd = k ? W[k - 1].zp : 0;
+  const spokenText = text.slice(0, spokenEnd).trim(), heardText = cut ? text.slice(0, cut.z).trim() : spokenText, remainingText = text.slice(spokenEnd).trim();
+  return { spokenText, cutWord: cut ? cut.text : null, heardText, remainingText, wordsSpoken: k, wordsTotal: W.length, complete: k === W.length, atS: tc };
 }
 // -> [{ t, kind: "pos" | "neg" | "question" , word }] plus { hedge: first-word start or null }
 export function microWordCues(timings, lists = MICRO_WORDS) {
@@ -316,6 +408,21 @@ export function createVoiceDetector(o = {}) {
 export const DEFAULT_BEHAVIOUR = {
   autoThink: true,              // the user's turn end starts "thinking" by itself (a host with an LLM may call think() instead)
   autoYield: false,             // barge-in: yield() by itself when the user talks over her (the host usually also stops the audio)
+  // DUCK-THEN-YIELD barge-in (spikes/lf_duplex), off unless enabled (createBehaviour(v, { bargeIn: { duck: 0.25, confirmMs: 300 } })). The user's voice
+  // onset while she speaks ducks her output at once (gain `duck` over `duckS`); if the voice is still on `confirmS` later, with at least minVoicedShare
+  // of that window voiced, she is paused and yields (the yield reaction + "yielded" with the heard text); a cough / click (voice gone for
+  // rejectSilenceS, or too little voice) restores the gain over restoreS and she carries on; no new duck for cooldownS after a rejection.
+  // When enabled it replaces autoYield. Needs an echo-cancelled mic (or headphones): her own voice heard as the user's would duck her.
+  bargeIn: { enabled: false, duck: 0.25, duckS: 0.07, confirmS: 0.3, minVoicedShare: 0.6, rejectSilenceS: 0.15, restoreS: 0.25, cooldownS: 0.8, pause: true },
+  analysisAsync: false,         // (lf_iriscode) true: speak({ pcm }) analyses the clip off the main thread (worker / slices); the plan lands a few frames in
+  // ECHO GATE for barge-in (spikes/lf_iriscode), off unless enabled (createBehaviour(v, { bargeIn: true, echoGate: true })): for a mic WITHOUT echo
+  // cancellation. Her own output is known (the clip's level at the clip clock x the output gain), so the gate learns how her voice comes back into the
+  // mic (delay, coupling, room decay: lag search on the level envelopes while she talks alone) and lets the user's voice count during her speech only
+  // where the mic is marginDb above that predicted echo. Until it has learned (the first ~1.5 s of her speech) the mic must be strictDb above its
+  // floor; if it finds no echo (AEC / headphones) it lets everything through. Needs speak({ pcm }) (or ref: () => dB of her output now). With an ATTEND
+  // listener created with { bands: true } it also compares 8 spectral bands (the user's voice fills bands her echo leaves empty): far fewer misses.
+  echoGate: { enabled: false, marginDb: 6, strictDb: 40, maxLagS: 0.4, decaysDbS: [60, 120, 240], minOpenS: 0.06, estEveryS: 0.25, minActiveS: 1.0,
+              minCorr: 0.35, windowS: 8, jitterS: 0.04, extendS: 0.3, minClearS: 0.12, bands: true, bandMarginDb: 8 },
   thinkTimeoutS: 9,             // thinking without a reply falls back to listening
   idleAfterS: 8,                // no user voice this long after a reply / turn: idle
   gaze: {
@@ -344,6 +451,7 @@ export const DEFAULT_BEHAVIOUR = {
   micro: {
     enabled: true,
     blinkPerMin: { idle: 16, listening: 15, thinking: 24, speaking: 24, yielding: 18 }, attentiveBlink: 0.8,   // fewer while the user talks, more while thinking
+    blinkIbiCV: null,             // (lf_iriscode, opt-in) e.g. 0.8: the viewer draws blink intervals log-normal with this CV (human-like); null = its uniform draw
     gazeBlink: { enabled: true, minDeg: 7, chance: [[7, 0.2], [12, 0.45], [20, 0.8], [30, 0.95]] },        // blink with a gaze shift (Evinger: likelier the larger)
     lid: { enabled: true, downPerDeg: 0.014, upPerDeg: 0.006, max: 0.12, min: -0.06, totalMax: 0.2, tauS: 0.07 },   // totalMax: the whole held lid (mood + settle + follow); above ~.25 the two lids droop unevenly (sheets/stills1)          // the upper lid follows the eyes' pitch
     drift: { enabled: true, deg: 0.22, hz: 0.35 },                                                          // slow fixational drift (the viewer does microsaccades)
@@ -362,14 +470,50 @@ export const DEFAULT_BEHAVIOUR = {
                checkin: 1.6, longblink: 0.6, signature: 0.25, wide: 0.3, quiet: 2.2 },
     cooldownS: { glance: 4, place: 8, read: 25, smile: 14, brow: 10, thinks: 15, shift: 20, swallow: 45, lips: 30, sigh: 40, nod: 18, checkin: 10,
                  longblink: 15, signature: 90, wide: 45, quiet: 0 }
+  },
+  // LIVELY (spikes/lf_smooth), off unless enabled (createBehaviour(v, { config: { lively: { enabled: true } } })): smoother hand-offs and more
+  // human head motion. Own random stream (the conversation schedule, micro and director draws stay the same); { enabled: false } = before, frame for frame.
+  lively: {
+    enabled: true,                 // default on since 2026-11-29 (user); { enabled: false } = the old motion, frame for frame
+    // tilt, lean-in, posture shift and the pitch-follows-F0 lag as critically damped followers (time constant = half the old lag, same ramp delay):
+    // the old first-order lags start every change with a velocity step (a visible "kick" in roll at listening -> thinking, in pitch on each F0 jump)
+    order2: { enabled: true },
+    // speech-coupled head motion beyond the pitch beat (Hadar et al. 1983; Graf et al. 2002; Busso et al. 2007: neutral speech moves ALL three axes,
+    // per-utterance SD 3.3 / 0.9 / 0.8 deg): a small turn and tilt ride on each accent beat; at a phrase end the head settles down and tilts a little
+    speechHead: { enabled: true, yawDeg: [0.8, 1.6], rollDeg: [0.6, 1.2], phrasePitchDeg: 0.5, phraseRollDeg: 0.8, phraseS: 0.9 },
+    // listener fast nods (Hale et al. 2019, J Nonverbal Behav 44: listeners show 2.6-6.5 Hz head-pitch "fast nods" ~22 % of the time, speakers ~10 %):
+    // short bursts of small fast pitch oscillation while the user's voice is on. Added after the head follower (its 90 deg/s^2 bound would eat them)
+    fastNods: { enabled: true, share: 0.2, hz: [2.6, 3.6], deg: [0.25, 0.45], cycles: [2, 4] },
+    // fine 1/f-type head sway: two more octaves of the idle noise at the same spectral slope (amplitude ~ f^-1.2, Collins & De Luca 1993 postural sway),
+    // so the head never sits frozen between actions (34 % of idle frames under 0.1 deg/s before)
+    pink: { enabled: true, octaves: [[0.8, 0.09], [1.7, 0.04]], rollShare: 0.5 }
   }
 };
+
+// (lf_duplex) bargeIn option: true | false | { enabled, duck, duckMs | duckS, confirmMs | confirmS, ... } -> config fields (functions stay with the adapter)
+function normBargeIn(v) {
+  if (v === true) return { enabled: true }; if (!v || typeof v !== "object") return { enabled: false };
+  const o = {}; for (const k of Object.keys(v)) if (typeof v[k] !== "function" && !(v[k] && typeof v[k] === "object")) o[k] = v[k];
+  if (Number.isFinite(+v.confirmMs)) o.confirmS = +v.confirmMs / 1000; if (Number.isFinite(+v.duckMs)) o.duckS = +v.duckMs / 1000; if (Number.isFinite(+v.restoreMs)) o.restoreS = +v.restoreMs / 1000;
+  delete o.confirmMs; delete o.duckMs; delete o.restoreMs; o.enabled = v.enabled !== false; return o;
+}
+// a gain ramp on a GainNode / AudioParam from the current value (linear, `s` seconds; 0 = now)
+export function rampGain(target, g, s = 0.07) {
+  const p = target && target.gain && typeof target.gain.setValueAtTime === "function" ? target.gain : target, ctx = (target && target.context) || null;
+  if (!p || typeof p.setValueAtTime !== "function") return false;
+  const now = ctx ? ctx.currentTime : 0, v = p.value;
+  if (p.cancelScheduledValues) p.cancelScheduledValues(now); p.setValueAtTime(v, now);
+  if (s > 0) p.linearRampToValueAtTime(g, now + s); else p.setValueAtTime(g, now);
+  return true;
+}
 
 // ------------------------------------------------------------------ the engine: pure, stepped once per frame (tests drive it directly)
 // o.controls: the model's control names; o.ranges: {name: [min, max]}; o.random; o.persona; o.clock: () => clip time of the playing reply (s)
 export function createEngine(o = {}) {
   const cfg = mergeDeep(DEFAULT_BEHAVIOUR, o.config || {});
-  if (o.legacy) cfg.micro = { ...cfg.micro, enabled: false };      // the behaviour before 2026-11-26 (spikes/lf_micro), frame for frame
+  if (o.bargeIn !== undefined && o.bargeIn !== null && o.bargeIn !== false) cfg.bargeIn = mergeDeep(cfg.bargeIn, normBargeIn(o.bargeIn));   // (lf_duplex) shorthand
+  if (o.echoGate !== undefined && o.echoGate !== null && o.echoGate !== false) cfg.echoGate = mergeDeep(cfg.echoGate, o.echoGate === true ? { enabled: true } : { enabled: true, ...o.echoGate });   // (lf_iriscode)
+  if (o.legacy) { cfg.micro = { ...cfg.micro, enabled: false }; cfg.lively = { ...cfg.lively, enabled: false }; }      // the behaviour before 2026-11-26 (spikes/lf_micro), frame for frame
   const persona = o.persona && o.persona.thinkDir ? { ...DEFAULT_PERSONA, ...o.persona } : makePersona((o.persona && o.persona.seed) || o.seed || 1, o.persona || {});
   const rand = o.random || seededRandom((persona.seed || 1) * 31 + 5), rr = (a, b) => a + (b - a) * rand(), rrA = a => rr(a[0], a[1]);
   const names = (o.controls || []).slice(), has = n => names.includes(n), ranges = o.ranges || {};
@@ -403,7 +547,135 @@ export function createEngine(o = {}) {
                 lastTarget: { x: 0, y: 0 }, swallowAt: MON ? T + mrA((MC.swallow || {}).everyS || [40, 110]) : 1e9, lipAt: MON ? T + mrA((MC.lipPart || {}).everyS || [20, 60]) : 1e9,
                 lipUntil: -1, lipAmt: 0, lip: 0, shiftAt: MON ? T + mrA((MC.shift || {}).everyS || [22, 55]) : 1e9, shiftT: { yaw: 0, pitch: 0, roll: 0 }, shift: { yaw: 0, pitch: 0, roll: 0 },
                 lastWordCue: -99, spk: 0, og: 1 };
+  // ---- lively (spikes/lf_smooth): own random stream, nothing below runs unless config.lively.enabled
+  const LC = cfg.lively || {}, LON = LC.enabled === true, lon = k => LON && LC[k] && LC[k].enabled !== false;
+  const lrand = o.livelyRandom || seededRandom((persona.seed || 1) * 6151 + 37), lr = (a, b) => a + (b - a) * lrand(), lrA = a => lr(a[0], a[1]);
+  const cd2 = (s, u, dt, Tc) => { const w = 1 / Tc, d = s.x - u, c = s.v + w * d, e = Math.exp(-w * dt); s.x = u + (d + c * dt) * e; s.v = (s.v - w * c * dt) * e; return s.x; };   // critically damped, exact for any dt
+  const lv = { tilt: { x: 0, v: 0 }, lean: { x: 0, v: 0 }, f0: { x: 0, v: 0 }, shift: { yaw: { x: 0, v: 0 }, pitch: { x: 0, v: 0 }, roll: { x: 0, v: 0 } },
+               yawSide: lrand() < 0.5 ? -1 : 1, fn: null, fnNext: 0,
+               pink: lon("pink") ? ["yaw", "pitch", "roll"].reduce((a, k) => { a[k] = makeNoise(lrand, (LC.pink.octaves || []).map(([hz, amp]) => ({ hz: hz * (k === "pitch" ? 1.13 : k === "roll" ? 0.91 : 1), amp: amp * (k === "roll" ? (LC.pink.rollShare ?? 0.5) : 1) }))); return a; }, {}) : null };
   const tier = o.tier || null;
+  // barge-in (spikes/lf_duplex): o.audio = { setGain(g, rampS), pause() } from the adapter (either may be missing: then only the events tell the host)
+  const AUD = o.audio || {}, BI = { phase: "off", t0: 0, voicedS: 0, quietS: 0, gain: 1, cooldownUntil: -1 };
+  const biCfg = () => cfg.bargeIn || {}, biOn = () => biCfg().enabled === true;
+  function setOutGain(g, s) { BI.rampFrom = outGainAt(T); BI.rampT0 = T; BI.rampS = s || 0; BI.gain = g; if (typeof AUD.setGain === "function") { try { AUD.setGain(g, s); } catch (e) { console.error(e); } } }
+  function outGainAt(t) { if (!(BI.rampS > 0) || t >= BI.rampT0 + BI.rampS) return t < BI.rampT0 && BI.rampFrom !== undefined ? BI.rampFrom : BI.gain; const u = clamp((t - BI.rampT0) / BI.rampS, 0, 1); return BI.rampFrom + (BI.gain - BI.rampFrom) * u; }
+  // ---- (lf_iriscode) echo gate: 10 ms cells of mic level and her output level (dB), lag / coupling / decay learned from them (see DEFAULT_BEHAVIOUR.echoGate)
+  const EGH = 0.01, egC = () => cfg.echoGate || {}, egOn = () => egC().enabled === true;
+  const EG = { n: 0, mic: null, ref: null, usr: null, cell: -1, micCell: -1, micNow: -120, off: null, floor: -70, floorExt: false, est: null, nextEst: 0, open: true, openRun: 0,
+               excess: null, mode: "off", fired: false };
+  const EGB = ECHO_BANDS.length - 1;
+  function egInit() { const n = Math.round(Math.max(2, egC().windowS ?? 8) / EGH); EG.n = n; EG.mic = new Float32Array(n).fill(-120); EG.ref = new Float32Array(n).fill(-120); EG.usr = new Uint8Array(n); EG.cell = Math.floor(T / EGH); EG.micCell = EG.cell;
+    EG.micB = new Float32Array(n * EGB).fill(-120); EG.refB = new Float32Array(n * EGB).fill(-120); EG.bandsNow = null; EG.hasBands = false; EG.tmpB = new Float32Array(EGB); }
+  function egRefBands(tCell, k) {                                  // her output's band levels at engine time tCell -> refB cell k (only when the mic has bands)
+    const o = k * EGB; if (!EG.hasBands || egC().bands === false) { EG.refB.fill(-120, o, o + EGB); return; }
+    const A = reply.ana, pcm = reply.pcm, sr = reply.sr; if (!reply.active || !pcm || !sr || typeof egC().ref === "function") { EG.refB.fill(-120, o, o + EGB); return; }
+    const tc = clipTime() - (T - tCell); if (tc < 0 || tc >= pcm.length / sr) { EG.refB.fill(-120, o, o + EGB); return; }
+    const len = Math.round(0.032 * sr), gDb = 20 * Math.log10(Math.max(1e-4, outGainAt(tCell)));
+    bandLevels(pcm, Math.round(tc * sr) - (len >> 1), len, sr, ECHO_BANDS, EG.tmpB); for (let b = 0; b < EGB; b++) EG.refB[o + b] = EG.tmpB[b] + gDb;
+  }
+  function egRefNow(tCell) {                                       // her output level (dB) at engine time tCell
+    const C = egC(), gDb = 20 * Math.log10(Math.max(1e-4, outGainAt(tCell)));
+    if (typeof C.ref === "function") { try { const v = +C.ref(tCell); return Number.isFinite(v) ? v + gDb : -120; } catch (e) { return -120; } }
+    const A = reply.ana; if (!reply.active || !A || !A.db) return -120;
+    const tc = clipTime() - (T - tCell); if (tc < 0 || tc >= A.duration) return -120;
+    return A.db[clamp(Math.round(tc / A.hop - 0.5), 0, A.n - 1)] + gDb;
+  }
+  function egMic(db, tl, floorDb, bands) {                         // a mic level: dB, the listener's own time of it, its noise floor, its band levels (all but db optional)
+    if (!egOn() || !Number.isFinite(db)) return;
+    if (!EG.mic) egInit();
+    const hb = bands && bands.length === EGB; if (hb && !EG.hasBands) EG.hasBands = true;
+    let tE = T;
+    if (Number.isFinite(tl)) { const o2 = T - tl; EG.off = EG.off === null || o2 < EG.off ? o2 : EG.off + 0.001 * 0.03; tE = tl + EG.off; }   // listener clock -> engine time (least-lag mapping)
+    const c = Math.min(Math.floor(T / EGH), Math.floor(tE / EGH));
+    for (let k = Math.max(EG.micCell + 1, c - EG.n + 1); k <= c; k++) { const i = ((k % EG.n) + EG.n) % EG.n; EG.mic[i] = db; if (hb) EG.micB.set(bands, i * EGB); }
+    if (c > EG.micCell) EG.micCell = c; EG.micNow = db;
+    if (Number.isFinite(floorDb)) { EG.floor = floorDb; EG.floorExt = true; }
+  }
+  function egTail(arr, end, k, len, tol = 0) {                     // the room-decayed envelope of her output at cell `end`: max_j ref[end-j] - k*j*hop,
+    let m = -120; const N = EG.n, J = Math.min(len, Math.ceil(45 / (k * EGH)));   // held flat over +-tol cells (timing jitter of the mic frames)
+    for (let j = -tol; j <= J + tol; j++) { const v = arr[(((end - j) % N) + N) % N] - k * Math.max(0, Math.abs(j) <= tol ? 0 : j - tol) * EGH; if (v > m) m = v; } return m;
+  }
+  function egTailB(end, k, b, tol) {                               // egTail on band b of refB
+    let m = -120; const N = EG.n, J = Math.ceil(45 / (k * EGH));
+    for (let j = -tol; j <= J + tol; j++) { const v = EG.refB[((((end - j) % N) + N) % N) * EGB + b] - k * Math.max(0, Math.abs(j) <= tol ? 0 : j - tol) * EGH; if (v > m) m = v; } return m;
+  }
+  function egEstimate() {                                          // lag search: which delay and decay make her output envelope look most like the mic
+    const C = egC(), N = EG.n, end = EG.micCell, maxL = Math.round((C.maxLagS ?? 0.4) / EGH), L0 = end - N + 1;
+    const r = new Float32Array(N), m = new Float32Array(N), u = new Uint8Array(N);
+    for (let i = 0; i < N; i++) { const k = (((L0 + i) % N) + N) % N; r[i] = EG.ref[k]; m[i] = EG.mic[k]; u[i] = EG.usr[k]; }
+    let rMax = -120, act = 0; for (let i = 0; i < N; i++) { if (r[i] > rMax) rMax = r[i]; } for (let i = 0; i < N; i++) if (r[i] > rMax - 30) act++;
+    if (act * EGH < (C.minActiveS ?? 1.5) || rMax < -100) return;
+    let best = null; const E = new Float32Array(N);
+    for (const k of C.decaysDbS || [120]) {
+      E[0] = r[0]; for (let i = 1; i < N; i++) E[i] = Math.max(r[i], E[i - 1] - k * EGH);
+      for (let L = 0; L <= maxL; L++) {
+        let n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+        for (let i = L + maxL; i < N; i++) { if (u[i]) continue; const x = E[i - L]; if (x < rMax - 40) continue; const y = m[i]; n++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; }
+        if (n < 50) continue; const vx = sxx - sx * sx / n, vy = syy - sy * sy / n, c = vx > 1e-9 && vy > 1e-9 ? (sxy - sx * sy / n) / Math.sqrt(vx * vy) : 0;
+        if (!best || c > best.corr) best = { corr: c, L, k };
+      }
+    }
+    if (!best) return;
+    // the lag from the correlation; the room decay as the one that gives the tightest echo bound (smallest p95 - p50 of mic - prediction) at that lag
+    let pick = null;
+    for (const k of C.decaysDbS || [120]) {
+      E[0] = r[0]; for (let i = 1; i < N; i++) E[i] = Math.max(r[i], E[i - 1] - k * EGH);
+      const d = []; for (let i = best.L + maxL; i < N; i++) if (!u[i] && E[i - best.L] > rMax - 40) d.push(m[i] - E[i - best.L]);
+      if (d.length < 30) continue; const sp = quant(d, 0.95) - quant(d, 0.5); if (!pick || sp < pick.sp) pick = { k, sp };
+    }
+    if (!pick) return; best.k = pick.k;
+    E[0] = r[0]; for (let i = 1; i < N; i++) E[i] = Math.max(r[i], E[i - 1] - best.k * EGH);
+    const d = [], fl = EG.floor; for (let i = best.L + maxL; i < N; i++) if (!u[i] && E[i - best.L] > rMax - 20) d.push(m[i] - E[i - best.L]);
+    if (d.length < 30) return;
+    const cpl = quant(d, 0.3), res = d.map(x => x - cpl), spread = Math.max(0, quant(res, 0.95) - quant(res, 0.5));
+    const rise = cpl + rMax - 10 - fl;                             // how far her loud parts lift the mic above its floor (30th pct: robust to the user talking)
+    let bandsEst = null;
+    if (EG.hasBands && C.bands !== false) {                        // per band: coupling (30th pct) and spread of mic - her band envelope at the found lag / decay
+      bandsEst = { c: new Float32Array(EGB), s: new Float32Array(EGB) }; const Eb = new Float32Array(N);
+      for (let b = 0; b < EGB; b++) {
+        for (let i = 0; i < N; i++) { const v = EG.refB[((((L0 + i) % N) + N) % N) * EGB + b]; Eb[i] = i ? Math.max(v, Eb[i - 1] - best.k * EGH) : v; }
+        const db = []; for (let i = best.L + maxL; i < N; i++) if (!u[i] && E[i - best.L] > rMax - 20) db.push(EG.micB[((((L0 + i) % N) + N) % N) * EGB + b] - Eb[i - best.L]);
+        if (db.length < 30) { bandsEst = null; break; }
+        const cb = quant(db, 0.3); bandsEst.c[b] = cb; bandsEst.s[b] = Math.max(0, quant(db, 0.95) - quant(db, 0.5));
+      }
+    }
+    EG.est = { corr: +best.corr.toFixed(3), lagS: best.L * EGH, decayDbS: best.k, couplingDb: cpl, spreadDb: spread, riseDb: rise, echo: best.corr >= (C.minCorr ?? 0.35) && rise > 4, unsure: best.corr < (C.minCorr ?? 0.35) && rise > 4, t: T, bands: bandsEst };   // unsure: the mic rises with her but no lag fits: stay strict
+  }
+  function egStep(dt) {                                            // per frame while enabled: write her output cells, re-estimate, decide open / closed
+    if (!EG.mic) egInit();
+    const C = egC(), c1 = Math.floor(T / EGH);
+    for (let c = Math.max(EG.cell + 1, c1 - EG.n + 1); c <= c1; c++) { const k = ((c % EG.n) + EG.n) % EG.n; EG.ref[k] = egRefNow(c * EGH); egRefBands(c * EGH, k); EG.usr[k] = 0; }
+    EG.cell = c1;
+    if (EG.micCell >= 0) { const k = ((EG.micCell % EG.n) + EG.n) % EG.n; if (user.voice && EG.open && EG.mode !== "free") EG.usr[k] = 1; }   // keep the user's own voice out of the learning
+    if (!EG.floorExt && EG.micCell >= 0) EG.floor = EG.micNow < EG.floor ? EG.micNow : Math.min(EG.floor + 1.5 * dt, EG.micNow);
+    if (T >= EG.nextEst) { EG.nextEst = T + (C.estEveryS ?? 0.25); egEstimate(); }
+    egDecide();
+    EG.openRun = user.voice && EG.open ? EG.openRun + dt : 0;
+    if (!user.voice) EG.fired = false;
+    // a voice that began inside her echo and has now come clear of it: the barge-in onset
+    if (biOn() && st.name === "speaking" && user.voice && !EG.fired && BI.phase === "off" && T >= BI.cooldownUntil && EG.openRun >= (C.minOpenS ?? 0.06) - 1e-9) { EG.fired = true; emit("bargein", { t: T, echo: EG.mode, late: true }); bargeInStart(); }
+  }
+  function egDecide() {                                            // open / closed for the newest mic level (also called at a speechstart, between frames)
+    const C = egC();
+    for (let c = EG.cell + 1, c1 = Math.floor(T / EGH); c <= c1; c++) { const k = ((c % EG.n) + EG.n) % EG.n; EG.ref[k] = egRefNow(c * EGH); egRefBands(c * EGH, k); EG.usr[k] = 0; EG.cell = c; }
+    // her output in the last maxLag + room tail, up to now: is there anything she could be hearing of herself?
+    const maxL = Math.round((C.maxLagS ?? 0.4) / EGH), cm = EG.micCell, mic = EG.micNow;
+    const herRecent = egTail(EG.ref, EG.cell, 60, EG.cell - cm + maxL + 40) > -100;
+    if (!herRecent) { EG.mode = "quiet"; EG.open = true; EG.excess = null; }
+    else if (!EG.est || EG.est.unsure) { EG.mode = "strict"; EG.excess = mic - (EG.floor + (C.strictDb ?? 24)); EG.open = EG.excess > 0; }
+    else if (!EG.est.echo) { EG.mode = "free"; EG.open = true; EG.excess = null; }
+    else { const tol = Math.round((C.jitterS ?? 0.04) / EGH), P = EG.est.couplingDb + egTail(EG.ref, cm - Math.round(EG.est.lagS / EGH), EG.est.decayDbS, 200, Math.min(tol, Math.round(EG.est.lagS / EGH))), margin = Math.max(C.marginDb ?? 6, EG.est.spreadDb + 2);
+      EG.mode = "echo"; EG.pred = P; EG.excess = mic - P - margin;
+      const BE = EG.est.bands;
+      if (BE && EG.hasBands) {                                     // spectral: the user fills bands her echo leaves empty; the 2nd-best band must clear its margin
+        const L = Math.round(EG.est.lagS / EGH), tl = Math.min(tol, L), cmK = ((cm % EG.n) + EG.n) % EG.n; let x1 = -99, x2 = -99;
+        for (let b = 0; b < EGB; b++) { const x = EG.micB[cmK * EGB + b] - (BE.c[b] + egTailB(cm - L, EG.est.decayDbS, b, tl)) - Math.max(C.bandMarginDb ?? 8, BE.s[b] + 2); if (x > x1) { x2 = x1; x1 = x; } else if (x > x2) x2 = x; }
+        EG.mode = "echo-bands"; EG.excessB = x2; EG.excess = Math.max(EG.excess, x2);
+      }
+      EG.open = EG.excess > 0 && mic > EG.floor + 6; }
+  }
+  const userVoiceNow = () => user.voice && (!egOn() || EG.open);
   // the director (off unless setDirector): see DEFAULT_BEHAVIOUR.director
   const DIR = { on: !!(cfg.director && cfg.director.enabled), cfg: cfg.director || {}, next: 0, pauseUntil: -1, last: {}, prev: null, log: [], act: null,
                 places: null, rand: null };
@@ -618,7 +890,7 @@ export function createEngine(o = {}) {
   // ---- user side
   function userEvent(e) {
     const tt = e.at ?? T;
-    if (e.type === "level") { user.level = e.level; return; }
+    if (e.type === "level") { user.level = e.level; if (Number.isFinite(e.db)) egMic(e.db, e.tl, e.floorDb, e.bands); return; }
     if (e.type === "speechstart") {
       user.voice = true; user.lastVoiceT = tt; user.lastSeen = T; if (!user.inTurn) { user.inTurn = true; user.turnStart = e.t0 ?? tt; user.pausesInTurn = 0; user.onsets = 0; }
       user.onsets++; pendingNod = null; settled = false;
@@ -630,7 +902,11 @@ export function createEngine(o = {}) {
       }
       if (st.auto && (st.name === "idle" || st.name === "yielding" || st.name === "thinking")) setState("listening");
       if (st.name === "idle" && idleQuiet > 15) notice();
-      if (st.name === "speaking") { emit("bargein", { t: T }); if (cfg.autoYield) yieldTurn(); }
+      if (st.name === "speaking") {
+        if (egOn()) { if (!EG.mic) egInit(); egDecide(); EG.openRun = 0; EG.fired = false; if (EG.open) { EG.fired = true; emit("bargein", { t: T, echo: EG.mode }); if (biOn()) bargeInStart(); else if (cfg.autoYield) yieldTurn(); }
+                      else emit("bargeingated", { t: T, mode: EG.mode, excessDb: EG.excess }); }   // (lf_iriscode) inside her echo: wait for it to come clear (egStep)
+        else { emit("bargein", { t: T }); if (biOn()) bargeInStart(); else if (cfg.autoYield) yieldTurn(); }
+      }
       return;
     }
     if (e.type === "speechend") { user.voice = false; user.lastStop = e.t0 ?? tt; return; }
@@ -692,8 +968,14 @@ export function createEngine(o = {}) {
   }
 
   // ---- reply (her clip)
+  // (lf_iriscode) clip.analysis may be a Promise (from analyseClipAsync), and clip.async / config.analysisAsync = true starts one here: the clip's
+  // prosody plan then arrives a few frames later instead of blocking this call (attachAnalysis). Default: analysed right here, as before.
   function speak(clip = {}) {
-    const ana = clip.analysis || (clip.pcm && clip.sampleRate ? analyseClip(clip.pcm, clip.sampleRate, { timings: clip.timings, nonSpeech: clip.nonSpeech }) : null);
+    const given = clip.analysis, isP = given && typeof given.then === "function";
+    const wantAsync = !given && clip.pcm && clip.sampleRate && (clip.async ?? cfg.analysisAsync) === true;
+    const pend = isP ? given : wantAsync ? analyseClipAsync(clip.pcm, clip.sampleRate, { timings: clip.timings, nonSpeech: clip.nonSpeech }) : null;
+    const ana = pend ? null : given || (clip.pcm && clip.sampleRate ? analyseClip(clip.pcm, clip.sampleRate, { timings: clip.timings, nonSpeech: clip.nonSpeech }) : null);
+    if (pend) { const tok = reply.tok = (reply.tok || 0) + 1; pend.then(A => { if (reply.tok === tok && reply.active && A) attachAnalysis(A, clip); }, e => console.error(e)); }
     reply.active = true; reply.t0 = T; reply.clock = clip.clock || null; reply.ana = ana; reply.yielded = false; reply.speechSeen = false;
     reply.cues = (clip.cues || []).slice().sort((a, b) => a.t - b.t); reply.cueI = 0; reply.accI = 0; reply.phI = 0; reply.nsI = 0; reply.pauseI = 0;
     reply.dur = clip.duration ?? (ana ? ana.duration : null);
@@ -701,6 +983,9 @@ export function createEngine(o = {}) {
     reply.end = lastLetter ? lastLetter.end : ana ? ana.speechEnd : reply.dur;
     reply.start = Array.isArray(clip.timings) && clip.timings.length ? (clip.timings.find(c => /[\p{L}\p{N}]/u.test(c.char || "")) || {}).start ?? 0 : ana ? ana.speechStart : 0;
     reply.yieldLead = rrA(cfg.gaze.yieldLeadS); reply.holdUntil = -1;
+    reply.pcm = clip.pcm || null; reply.sr = clip.sampleRate || 0;   // (lf_iriscode) the echo gate's band reference
+    reply.words = Array.isArray(clip.timings) && clip.timings.length ? clip.timings : Array.isArray(clip.words) && clip.words.length ? clip.words : null;   // (lf_duplex) for the heard text
+    if (BI.phase === "duck") { BI.phase = "off"; } if (BI.gain < 1) setOutGain(1, 0);   // a new clip starts at full gain
     if (ana && ana.speechStart > 0.35) inhale(Math.min(0.6, ana.speechStart), cfg.breath.deep);   // an inhale before the first word
     reply.mw = []; reply.mwI = 0;
     if (MON && Array.isArray(clip.timings) && (mon("words") || mon("hedgePress"))) {   // (micro) word-timed flickers; LLM tags near a word win
@@ -711,7 +996,18 @@ export function createEngine(o = {}) {
         if (t0 >= T && T - (last.hedgePreview ?? -99) > 3) { pulse("mouth:press", H.durS, H.amount, bump, t0); emit("micro", { name: "hedgepress", t: t0 }); }
       }
     }
-    return ana;
+    return pend || ana;
+  }
+  function attachAnalysis(A, clip) {                                 // a late analysis: plan from now on, skip what the clip has already passed
+    const tc = clipTime(), hasT = Array.isArray(clip.timings) && clip.timings.length;
+    reply.ana = A; if (reply.dur == null) reply.dur = A.duration;
+    if (!hasT) { reply.end = A.speechEnd; reply.start = A.speechStart; }
+    while (reply.accI < A.accents.length && A.accents[reply.accI].t < tc - 0.1) reply.accI++;
+    while (reply.phI < A.phraseEnds.length && A.phraseEnds[reply.phI] < tc - 0.05) reply.phI++;
+    while (reply.pauseI < A.pauses.length && A.pauses[reply.pauseI].t0 < tc - 0.05) reply.pauseI++;
+    while (reply.nsI < A.nonSpeech.length && A.nonSpeech[reply.nsI].start < tc - 0.05) reply.nsI++;
+    if (A.speechStart > 0.35 && tc < A.speechStart - 0.2) inhale(Math.min(0.6, A.speechStart - tc), cfg.breath.deep);
+    emit("analysis", { t: T, lateS: tc });
   }
   function clipTime() { if (reply.clock) { const c = reply.clock(); if (Number.isFinite(c)) return c; } return T - reply.t0; }
   function stepReply(dt, f) {
@@ -739,11 +1035,24 @@ export function createEngine(o = {}) {
       const a = A.accents[reply.accI++]; if (a.t < tc - 0.1) continue;
       const depth = clamp(P.nodDeg[0] + (P.nodDeg[1] - P.nodDeg[0]) * clamp(0.5 * (a.f0z + a.ez) / 2, 0, 1), P.nodDeg[0], P.nodDeg[1]) * persona.expressiveness;
       // a beat: the head rides up with the pitch rise into the accent, then drops past rest after it (peak down ~0.2 s after the vowel)
-      if (refractory("beat", 0.9)) pulse("pitch", 0.9, Math.min(depth, cfg.maxNodDeg - 0.5), u => 0.35 * bump(clamp(u / 0.45, 0, 1)) - bump(clamp((u - 0.25) / 0.75, 0, 1)), T, "beat");
+      if (refractory("beat", 0.9)) {
+        pulse("pitch", 0.9, Math.min(depth, cfg.maxNodDeg - 0.5), u => 0.35 * bump(clamp(u / 0.45, 0, 1)) - bump(clamp((u - 0.25) / 0.75, 0, 1)), T, "beat");
+        if (lon("speechHead")) {                                       // (lively) a turn + tilt ride on the beat, mostly alternating sides, scaled like the nod
+          const S = LC.speechHead, k = Math.sqrt(depth / Math.max(0.1, P.nodDeg[1])) * persona.expressiveness;
+          lv.yawSide = lrand() < 0.7 ? -lv.yawSide : lv.yawSide;
+          pulse("yaw", 1.1, lv.yawSide * lrA(S.yawDeg) * k, bump);
+          const big = rollRoom(1) >= rollRoom(-1) ? 1 : -1, rs = lrand() < 0.6 ? big : -big, room = 0.6 * rollRoom(rs);   // mostly toward the side the model has room on
+          if (room > 0.2) pulse("roll", 1.2, rs * Math.min(room, lrA(S.rollDeg) * k), bump);
+        }
+      }
       if (a.big && refractory("browBeat", 1.8)) brow(P.browUp, 0.75);
     }
     // blinks at phrase boundaries (not inside a stressed word): at the phrase end, 60 %
-    while (reply.phI < A.phraseEnds.length && A.phraseEnds[reply.phI] <= tc) { reply.phI++; if (rand() < 0.45 && refractory("blinkPhrase", 2.2)) doBlink(true); }
+    while (reply.phI < A.phraseEnds.length && A.phraseEnds[reply.phI] <= tc) { reply.phI++; if (rand() < 0.45 && refractory("blinkPhrase", 2.2)) doBlink(true);
+      if (lon("speechHead") && T - (last.phraseSettle ?? -99) > 1.2) {   // (lively) the head settles at a phrase end: down a little, a slight tilt
+        const S = LC.speechHead, d = S.phraseS, big = rollRoom(1) >= rollRoom(-1) ? 1 : -1, rs = lrand() < 0.7 ? big : -big, room = 0.6 * rollRoom(rs); last.phraseSettle = T;
+        pulse("pitch", d, -S.phrasePitchDeg * persona.expressiveness, bump); if (room > 0.2) pulse("roll", d + 0.3, rs * Math.min(room, S.phraseRollDeg * persona.expressiveness), bump);
+      } }
     // her own pauses >= 0.4 s: a quick inhale
     while (reply.pauseI < A.pauses.length && A.pauses[reply.pauseI].t0 <= tc) { const p = A.pauses[reply.pauseI++]; if (p.t1 - p.t0 >= 0.4) inhale(Math.min(0.45, p.t1 - p.t0 - 0.05), 0.85); }
     // non-speech in the clip: a breath -> the breath control; a sigh -> a long exhale + gaze down
@@ -754,9 +1063,50 @@ export function createEngine(o = {}) {
     }
   }
   function endReply() { reply.active = false; reply.clock = null; }
-  function yieldTurn() {                                            // barge-in: brows up a touch, eyes on the user, give up the floor
+  // how far the reply got: words heard up to the cut (see heardSoFar); after the clip ended, all of it
+  function heard(lagS = 0) {
+    const src = reply.words; if (!src) return { spokenText: null, cutWord: null, heardText: null, remainingText: null, wordsSpoken: 0, wordsTotal: 0, complete: !reply.active, atS: reply.active ? clipTime() - lagS : null };
+    const tc = reply.active ? clipTime() - lagS : Infinity, h = heardSoFar(src, tc);
+    return h ? { ...h, atS: reply.active ? tc : null } : { spokenText: null, cutWord: null, heardText: null, remainingText: null, wordsSpoken: 0, wordsTotal: 0, complete: !reply.active, atS: reply.active ? tc : null };
+  }
+  function yieldTurn(opts = {}) {                                   // barge-in: brows up a touch, eyes on the user, give up the floor
+    const h = { ...heard(+opts.lagS || 0), t: T, reason: opts.reason || "manual" };
     brow(0.45, 0.9); gaze.override = null; setGaze(true, 2.5, "user"); gaze.lockOn = false; reply.yielded = true;
-    endReply(); yieldHold = true; setState("listening"); emit("yield", { t: T });
+    endReply(); yieldHold = true; setState("listening"); emit("yield", { t: T }); emit("yielded", h);
+    return h;
+  }
+  function bargeInStart() {                                         // the user's onset while she speaks: duck now, decide confirmS later
+    const C = biCfg();
+    if (BI.phase === "duck") return;
+    if (T < BI.cooldownUntil) { emit("bargeinignored", { t: T, reason: "cooldown" }); return; }
+    BI.phase = "duck"; BI.t0 = T; BI.voicedS = 0; BI.quietS = 0; BI.maskedS = 0; BI.hadReply = reply.active;
+    setOutGain(C.duck ?? 0.25, C.duckS ?? 0.07); emit("bargeinduck", { t: T, gain: C.duck ?? 0.25 });
+  }
+  function bargeInReject(reason) {
+    const C = biCfg(); BI.phase = "off"; BI.cooldownUntil = T + (C.cooldownS ?? 0.8);
+    setOutGain(1, C.restoreS ?? 0.25); emit("bargeinreject", { t: T, reason, voicedS: BI.voicedS, afterS: T - BI.t0 });
+  }
+  function stepBargeIn(dt, speakingNow) {
+    if (BI.phase !== "duck") { if (BI.gain < 1 && !speakingNow && notSpeakingFor > 0.15) setOutGain(1, 0); return; }   // after a confirmed yield: back to 1 once she is silent
+    const C = biCfg();
+    const uv = userVoiceNow();                                       // (lf_iriscode) = user.voice unless the echo gate is on
+    // (lf_iriscode) echo gate: a voice the listener hears that the gate can't tell from her echo is "masked": neither voice nor silence. The window
+    // then waits (up to extendS) for the ducked echo to die down (lag + room) and decides on the clear frames only.
+    const masked = egOn() && user.voice && !uv;
+    if (uv) { BI.voicedS += dt; BI.quietS = 0; } else if (masked) BI.maskedS = (BI.maskedS || 0) + dt; else BI.quietS += dt;
+    if (st.name !== "speaking" || (BI.hadReply && !reply.active)) return bargeInReject("replyended");   // her reply ended on its own inside the window: nothing to cut
+    if (BI.quietS >= (C.rejectSilenceS ?? 0.15) - 1e-9) return bargeInReject("short");
+    const win = C.confirmS ?? 0.3, el = T - BI.t0;
+    if (masked && el < win + (egC().extendS ?? 0.3) - 1e-9) return;
+    if (el >= win - 1e-9) {
+      const need = egOn() ? Math.max(egC().minClearS ?? 0.12, (C.minVoicedShare ?? 0.6) * Math.min(win, el - (BI.maskedS || 0))) : (C.minVoicedShare ?? 0.6) * win;
+      if (!uv || BI.voicedS < need - 1e-9) return bargeInReject("unvoiced");
+      BI.phase = "off"; BI.cooldownUntil = T + (C.cooldownS ?? 0.8);
+      const voicedS = BI.voicedS;
+      if (C.pause !== false && typeof AUD.pause === "function") { try { AUD.pause(); } catch (e) { console.error(e); } }
+      const h = yieldTurn({ reason: "bargein", lagS: C.lagS || 0 });
+      emit("bargeinconfirm", { t: T, afterS: T - BI.t0, voicedS, heard: h });
+    }
   }
   function holdFloor(s = 2) {                                       // "I am not done": gaze away, a slight inhale, no turn yield until it passes
     reply.holdUntil = T + s; gaze.override = { until: T + Math.min(s, 2.5) }; setGaze(false, Math.min(s, 2.5), "hold", speakAway(false)); inhale(0.45, 0.7); gaze.lockOn = false; reply.yielded = false;
@@ -784,7 +1134,8 @@ export function createEngine(o = {}) {
         else mic.shiftAt = T + mr(4, 10);
       }
       if (s !== "idle") mic.shiftT = { yaw: 0, pitch: 0, roll: 0 };
-      const k = lagK(dt, (s === "idle" ? 1.4 : 2.0)); for (const a of ["yaw", "pitch", "roll"]) mic.shift[a] += (mic.shiftT[a] - mic.shift[a]) * k;
+      if (lon("order2")) { const Tc = (s === "idle" ? 1.4 : 2.0) / 2; for (const a of ["yaw", "pitch", "roll"]) mic.shift[a] = cd2(lv.shift[a], mic.shiftT[a], dt, Tc); }   // (lively) no velocity step
+      else { const k = lagK(dt, (s === "idle" ? 1.4 : 2.0)); for (const a of ["yaw", "pitch", "roll"]) mic.shift[a] += (mic.shiftT[a] - mic.shift[a]) * k; }
     }
     if (mon("thinkSearch") && !gaze.onUser && (gaze.kind === "think" || gaze.kind === "read") && T >= mic.thinkNext) {   // small saccades around the aversion
       const S = MC.thinkSearch, a = mr(0, 2 * Math.PI), r = mrA(S.stepDeg), rd = gaze.kind === "read";
@@ -857,6 +1208,8 @@ export function createEngine(o = {}) {
     if (vs) { speakingFor += dt; notSpeakingFor = 0; reply.lastSpeak = T; } else { notSpeakingFor += dt; speakingFor = 0; }
     wasSpeaking = vs;
     if (yieldHold && notSpeakingFor > 0.3) yieldHold = false;      // after a yield the clip may run on for a moment until the host stops it
+    if (egOn()) egStep(dt);                                          // (lf_iriscode) echo gate, off by default
+    if (BI.phase !== "off" || BI.gain < 1) stepBargeIn(dt, vs);     // (lf_duplex) duck-then-yield; nothing runs here while barge-in is idle
     if (st.auto && vs && !yieldHold && st.name !== "speaking" && (speakingFor > 0.05 || reply.active)) setState("speaking");
     if (st.auto && st.name === "speaking" && T >= reply.holdUntil) {   // holdFloor: the floor is kept (gaze away) until it passes, even if the clip ended
       const tc = reply.active ? clipTime() : 0;
@@ -878,9 +1231,11 @@ export function createEngine(o = {}) {
     if (!gaze.onUser) { yaw += gaze.head || 0; pitch += gaze.headPitch || 0; }
     else if (user.pos) yaw -= clamp(user.pos.x * 0.3, -6, 6);        // part of the way toward where the user actually is (camera attention)
     if (settled) pitch -= 1.2;
-    tilt += (tiltTarget - tilt) * lagK(dt, 0.9); roll += tilt;
-    lean += (leanTarget - lean) * lagK(dt, 0.6); zoom -= lean;   // closer
-    const fz = sp && reply.active && reply.ana ? reply.ana.f0zAt(clipTime()) : 0; headF0 += (fz - headF0) * lagK(dt, 0.15);
+    const o2 = lon("order2");                                          // (lively) critically damped: same ramp delay, no velocity step at a target change
+    if (o2) tilt = cd2(lv.tilt, tiltTarget, dt, 0.45); else tilt += (tiltTarget - tilt) * lagK(dt, 0.9); roll += tilt;
+    if (o2) lean = cd2(lv.lean, leanTarget, dt, 0.3); else lean += (leanTarget - lean) * lagK(dt, 0.6); zoom -= lean;   // closer
+    const fz = sp && reply.active && reply.ana ? reply.ana.f0zAt(clipTime()) : 0; if (o2) headF0 = cd2(lv.f0, fz, dt, 0.075); else headF0 += (fz - headF0) * lagK(dt, 0.15);
+    if (lv.pink) { const k = ar * (sp ? 1.2 : 1); yaw += lv.pink.yaw(T) * k; pitch += lv.pink.pitch(T) * k; roll += lv.pink.roll(T) * k; }   // (lively) fine 1/f-type sway
     { const P = cfg.prosody; pitch += clamp(headF0 * P.pitchDegPerZ * persona.expressiveness, -P.pitchDownMax, P.pitchUpMax); }   // the head follows the pitch (Munhall)
     if (MON) { yaw += mic.shift.yaw; pitch += mic.shift.pitch; roll += mic.shift.roll; }   // (micro) idle posture shifts
     const mouthOut = {};
@@ -899,6 +1254,17 @@ export function createEngine(o = {}) {
     // chin down: throat flecks below -3. Stay inside the viewer's limits short of its soft knee (it eases from 75 % of the room), so its knee adds no jerk
     { const L = o.limits ? o.limits() : null, dn = L && L.pitch ? -L.pitch[0] / DEG : 3.5, up = L && L.pitch ? L.pitch[1] / DEG : 4; pitch = clamp(pitch, -Math.min(cfg.maxNodDeg - 0.5, 0.82 * dn), 0.72 * up); }
     yaw = fol.yaw.step(yaw, dt); pitch = fol.pitch.step(pitch, dt); roll = fol.roll.step(clamp(roll, -6, 6), dt);
+    if (lon("fastNods")) {                                             // (lively) listener fast nods: bursts of 2-4 small cycles while the user's voice is on
+      const F = LC.fastNods, on = st.name === "listening" && user.voice && !pendingNod;
+      if (lv.fn) { const u = (T - lv.fn.t0) / lv.fn.dur; if (u >= 1) lv.fn = null; else pitch += lv.fn.amp * Math.sin(2 * Math.PI * lv.fn.cyc * u) * bump(u); }   // zero value and slope at both ends
+      else if (on && T >= lv.fnNext) {
+        const hz = lrA(F.hz), cyc = Math.round(lrA(F.cycles)), dur = cyc / hz;
+        lv.fn = { t0: T, dur, cyc, amp: -lrA(F.deg) };                 // starts chin-down (a nod); bursts cover ~share of the time her user talks
+        lv.fnNext = T + dur + dur * (1 / Math.max(0.05, F.share) - 1) * lr(0.4, 1.6);
+        if (lv.fn) emit("micro", { name: "fastnod", t: T, hz, cyc });
+      }
+      if (lv.fn) { const L = o.limits ? o.limits() : null, dn = L && L.pitch ? -L.pitch[0] / DEG : 3.5; pitch = Math.max(pitch, -Math.min(cfg.maxNodDeg - 0.5, 0.82 * dn)); }
+    }
 
     // ---- face: mood baseline, breath, lips during the wait, energy-scaled vowels, smiling speech
     const dw = f.driverWeights || {};
@@ -986,6 +1352,11 @@ export function createEngine(o = {}) {
     on, step, setState: (s, opts) => setState(s, { manual: true, ...opts }), get state() { return st.name; }, get time() { return T; },
     set auto(v) { st.auto = !!v; }, get auto() { return st.auto; },
     think() { setState("thinking"); }, speak, yield: yieldTurn, holdFloor, cue, endReply,
+    heard: (lagS = 0) => heard(lagS),                               // (lf_duplex) how far the current reply got, without yielding
+    setBargeIn(v) { cfg.bargeIn = mergeDeep(cfg.bargeIn || {}, normBargeIn(v)); if (!biOn() && BI.phase === "duck") { BI.phase = "off"; setOutGain(1, biCfg().restoreS ?? 0.25); } return { ...cfg.bargeIn }; },
+    get bargeIn() { return { ...biCfg(), phase: BI.phase, gain: BI.gain }; },
+    setEchoGate(v) { cfg.echoGate = mergeDeep(cfg.echoGate || {}, v === true ? { enabled: true } : v === false || !v ? { enabled: false } : { enabled: v.enabled !== false, ...v }); if (!egOn()) { EG.open = true; EG.mode = "off"; } return { ...cfg.echoGate }; },
+    get echoGate() { return { enabled: egOn(), mode: egOn() ? EG.mode : "off", open: !egOn() || EG.open, excessDb: EG.excess, micDb: EG.micNow, echoDb: EG.mode === "echo" || EG.mode === "echo-bands" ? EG.pred : null, floorDb: EG.floor, estimate: EG.est ? { ...EG.est } : null }; },
     user: userEvent,                                                // {type: speechstart|pause|speechend|turnend|level, ...}
     setUser(p) { if (p.pos) user.pos = { x: +p.pos.x || 0, y: +p.pos.y || 0 }; if ("present" in p) { const was = user.present; user.present = p.present; if (p.present && was === false) { memo.visits++; notice(); } } if ("smile" in p) { if (p.smile > 0.5 && refractory("mirrorSmile", 6)) smile(0.12 + 0.12 * persona.expressiveness, 2.4, 0.6); } },
     setMood(m) { for (const k of ["valence", "arousal", "engagement"]) if (k in m) moodT[k] = clamp(+m[k], k === "valence" ? -1 : 0, 1); },
@@ -1037,7 +1408,15 @@ export function createBehaviour(viewer, o = {}) {
   const canWink = () => Math.abs((viewer.basePose ? viewer.basePose.yaw : 0) / DEG) <= 20;
   const nG = viewer.info && Number.isFinite(viewer.info.n) ? viewer.info.n : null, tinyMax = ((o.config && o.config.expr) || {}).tinyMaxGaussians ?? DEFAULT_BEHAVIOUR.expr.tinyMaxGaussians;
   const tier = o.tier ?? (nG !== null && nG <= tinyMax ? "tiny" : null);   // (micro) the tiny tier gets lower open-smile caps
-  const eng = createEngine({ ...o, tier, controls: ctlList, ranges, canShake, canWink, limits: () => viewer.limits || null });
+  // (lf_duplex) barge-in output: the host's setGain(g, rampS) / GainNode / AudioParam, else the viewer's output gain (after the driver's analyser tap,
+  // so ducking never changes what the loudness driver hears); pause: the host's pause(), else the viewer's attached media element
+  const BIo = o.bargeIn && typeof o.bargeIn === "object" ? o.bargeIn : {};
+  const audio = {
+    setGain: typeof BIo.setGain === "function" ? BIo.setGain : BIo.gain ? (g, s) => rampGain(BIo.gain, g, s)
+      : (g, s) => (typeof viewer.setOutputGain === "function" ? viewer.setOutputGain(g, { rampS: s }) : false),
+    pause: typeof BIo.pause === "function" ? BIo.pause : () => (typeof viewer.pauseAudio === "function" ? viewer.pauseAudio() : false)
+  };
+  const eng = createEngine({ ...o, tier, controls: ctlList, ranges, canShake, canWink, limits: () => viewer.limits || null, audio });
   let enabled = o.enabled !== false, listener = null, offs = [], attention = null, savedPreset = null, last = null;
   const mode = typeof viewer.addLayer === "function" ? "layer" : "stub";
   const AC = { buf: null };
@@ -1049,7 +1428,7 @@ export function createBehaviour(viewer, o = {}) {
     const sr = (an.context && an.context.sampleRate) || 48000;
     // the end-of-turn pitch (question?) from the last voiced frames
     if (listener.vad.speaking && dbv > -50) { const p = pitchMcLeod(AC.buf.subarray(AC.buf.length - Math.min(AC.buf.length, Math.round(sr * 0.04))), sr); if (p.clarity > 0.75) { listener.f0.push({ t, st: 12 * Math.log2(p.f0 / 100) }); if (listener.f0.length > 400) listener.f0.shift(); } }
-    eng.user({ type: "level", level: listener.vad.level });
+    eng.user({ type: "level", level: listener.vad.level, db: dbv });   // (lf_iriscode) db: the echo gate (unused while it is off)
     for (const ev of listener.vad.feed(dbv, dt, t)) {
       if (ev.type === "turnend") ev.question = isQuestion(listener.f0, ev.t0);
       eng.user(ev);
@@ -1093,6 +1472,7 @@ export function createBehaviour(viewer, o = {}) {
       p.idle.gaze.aversion.enabled = false;                          // aversions are scheduled by state
       if (p.speech && p.speech.beat) { p.speech.beat.nodDeg = 0; p.speech.beat.enabled = false; }   // beats and the phrase-end settle: replaced by prosody nods (3.1.4)
       if (p.idle.blink && "halfChance" in p.idle.blink) { p.idle.blink.halfChance = 0.12; p.idle.blink.gazeDipDeg = 1.5; }   // the viewer's blink quality (3.1.10), off in its defaults
+      const ibiCV = ((o.config || {}).micro || {}).blinkIbiCV; if (p.idle.blink && Number.isFinite(ibiCV) && ibiCV >= 0) p.idle.blink.ibiCV = ibiCV;   // (lf_iriscode) opt-in
       // the viewer's eye model would turn the head after large saccades (leadHead) and blink on them: this layer does both itself (bounded head
       // acceleration, gaze-shift blinks counted in the blink budget), so the viewer's are off while enabled (doubled, they gave a 4 deg head step)
       if (p.idle.eyes || "eyes" in p.idle) { p.idle.eyes = { ...(p.idle.eyes || {}), leadHead: { ...((p.idle.eyes || {}).leadHead || {}), enabled: false }, blinkOnSaccadeChance: 0 }; }
@@ -1102,6 +1482,7 @@ export function createBehaviour(viewer, o = {}) {
       p.idle.sway.enabled = s.idle.sway.enabled; p.idle.gaze.aversion.enabled = s.idle.gaze.aversion.enabled; p.idle.blink.intervalS = s.idle.blink.intervalS; p.idle.blink.intervalSpeakingS = s.idle.blink.intervalSpeakingS;
       if (p.speech && p.speech.beat && s.speech && s.speech.beat) { p.speech.beat.nodDeg = s.speech.beat.nodDeg; p.speech.beat.enabled = s.speech.beat.enabled; }
       if (p.idle.blink && s.idle.blink && "halfChance" in s.idle.blink) { p.idle.blink.halfChance = s.idle.blink.halfChance; p.idle.blink.gazeDipDeg = s.idle.blink.gazeDipDeg; }
+      if (p.idle.blink && s.idle.blink && "ibiCV" in p.idle.blink) { if ("ibiCV" in s.idle.blink) p.idle.blink.ibiCV = s.idle.blink.ibiCV; else delete p.idle.blink.ibiCV; }   // (lf_iriscode)
       if ("eyes" in s.idle || p.idle.eyes) p.idle.eyes = s.idle.eyes ? JSON.parse(JSON.stringify(s.idle.eyes)) : p.idle.eyes;
       viewer.setPreset(p); savedPreset = null;
     }
@@ -1135,7 +1516,9 @@ export function createBehaviour(viewer, o = {}) {
       if (typeof src.on === "function") {
         const offs2 = [], hook = (ev, fn) => { const r = src.on(ev, fn); if (typeof r === "function") offs2.push(r); };
         // ATTEND's times are its own audio clock: re-anchor them on the engine's clock (now minus how long ago)
-        hook("level", x => eng.user({ type: "level", level: typeof x === "number" ? x : x && Number.isFinite(x.db) ? clamp((x.db - (x.floorDb ?? -70) - 6) / 30, 0, 1) : (x && x.level) || 0 }));
+        hook("level", x => eng.user({ type: "level", level: typeof x === "number" ? x : x && Number.isFinite(x.db) ? clamp((x.db - (x.floorDb ?? -70) - 6) / 30, 0, 1) : (x && x.level) || 0,
+                                      db: x && typeof x === "object" ? x.db : undefined, tl: x && typeof x === "object" ? x.t : undefined, floorDb: x && typeof x === "object" ? x.floorDb : undefined,
+                                      bands: x && typeof x === "object" ? x.bands : undefined }));   // (lf_iriscode) db / t / floor: the echo gate
         hook("speechstart", () => eng.user({ type: "speechstart", t0: eng.time }));
         hook("speechend", () => eng.user({ type: "speechend", t0: eng.time - 0.12 }));
         hook("pause", x => { if (x && x.final) return; eng.user({ type: "pause", t0: eng.time - ((x && x.duration) || 0.25) }); });
@@ -1159,4 +1542,4 @@ export function createBehaviour(viewer, o = {}) {
   return api;
 }
 
-export default { createBehaviour, createEngine, makeSmoothFollower, analyseClip, pitchMcLeod, parseTags, anchorCues, timingWords, microWordCues, MICRO_WORDS, LEGACY_TAGS, makePersona, createVoiceDetector, seededRandom, makeNoise, makeFollower, DEFAULT_PERSONA, DEFAULT_BEHAVIOUR, TAGS, STATES, BEHAVIOUR_VERSION };
+export default { bandLevels, ECHO_BANDS, createBehaviour, createEngine, heardSoFar, rampGain, makeSmoothFollower, analyseClip, analyseClipAsync, analyseClipSteps, pitchMcLeod, parseTags, anchorCues, timingWords, microWordCues, MICRO_WORDS, LEGACY_TAGS, makePersona, createVoiceDetector, seededRandom, makeNoise, makeFollower, DEFAULT_PERSONA, DEFAULT_BEHAVIOUR, TAGS, STATES, BEHAVIOUR_VERSION };
