@@ -203,10 +203,10 @@ export function readDetail(d) {                                   // render.deta
 // The pupils (catchlights): per blinkSweep eye, the opacity-weighted centre of the dark (base colour luminance < 0.18), opaque Gaussians within 8 mm that move
 // with gazeX; null for an eye with too few. A few ms over the model once at load (front models with a blink sweep only).
 function findPupils(D, BS, alpha0, gk, Km) {
-  if (gk < 0 || !D.dc || !D.mot) return null; const m = D.mean, mo = D.mot, dc = D.dc, n = D.n;
+  const mh = D.h16 && D.h16.mot, f16 = halfTable(); if (gk < 0 || !D.dc || !(mh || D.mot)) return null; const m = D.mean, mo = mh ? { length: mh.length } : D.mot, dc = D.dc, n = D.n;
   return BS.eyes.map(([cx0, top, bot]) => { const cy0 = 0.5 * (top + bot); let sx = 0, sy = 0, sw = 0;
     for (let i = 0; i < n; i++) { const x = m[i * 3], y = m[i * 3 + 1]; if (Math.abs(x - cx0) > 0.008 || Math.abs(y - cy0) > 0.008 || alpha0[i] < 0.3) continue;
-      const o = (i * Km + gk) * 3; if (Math.hypot(mo[o], mo[o + 1], mo[o + 2]) < 0.0005) continue;
+      const o = (i * Km + gk) * 3; if ((mh ? Math.hypot(f16[mh[o]], f16[mh[o + 1]], f16[mh[o + 2]]) : Math.hypot(mo[o], mo[o + 1], mo[o + 2])) < 0.0005) continue;
       const l = 0.299 * (C0 * dc[i * 3] + 0.5) + 0.587 * (C0 * dc[i * 3 + 1] + 0.5) + 0.114 * (C0 * dc[i * 3 + 2] + 0.5); if (l >= 0.18) continue;
       sx += alpha0[i] * x; sy += alpha0[i] * y; sw += alpha0[i]; }
     return sw > 3 ? [sx / sw, sy / sw] : null; });
@@ -227,6 +227,10 @@ function halfTable() {
   }
   return H2F;
 }
+// (lf_perf) a half-float field's float32 copy, made on first read (exactly H2F of each half, as before); assigning replaces it (null frees it)
+function lazyHalf(d, name, u) { let v; Object.defineProperty(d, name, { configurable: true, enumerable: true, get() { if (v === undefined) { const f16 = halfTable(), n = u.length; v = new Float32Array(n); for (let i = 0; i < n; i++) v[i] = f16[u[i]]; } return v; }, set(x) { v = x; } }); }
+// (lf_perf) a non-zero test for field `name`: from the half bits when the file has them (+-0 are the only halves that read as 0; no float copy needed)
+function nzOf(D, name) { const u = D.h16 && D.h16[name]; if (u) return i => (u[i] & 0x7fff) !== 0; const f = D[name]; return i => f[i] !== 0; }
 function parseModel(buf) {
   if (buf.length < 8) throw fail("format", "Not an OpenAvatar model file (too short).");
   const hl = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(0, true);
@@ -244,7 +248,7 @@ function parseModel(buf) {
     if (off + bytes > buf.length) throw fail("format", "Model file is truncated (field " + name + ").");
     const raw = buf.slice(off, off + bytes).buffer; off += bytes;
     if (type === "f4") d[name] = new Float32Array(raw);
-    else { const u = new Uint16Array(raw), f = new Float32Array(cnt); for (let i = 0; i < cnt; i++) f[i] = f16[u[i]]; d[name] = f; d.h16[name] = u; }
+    else { const u = new Uint16Array(raw); lazyHalf(d, name, u); d.h16[name] = u; }
   }
   return d;
 }
@@ -259,7 +263,8 @@ function decodeCompact(buf, hdr, hl, ver) {
   for (const [name, enc, shape, p = {}] of hdr.fields) {
     const per = shape.reduce((a, b) => a * b, 1), cnt = n * per;
     if (enc === "f4") { need(4 * cnt); const a = new Float32Array(cnt); for (let i = 0; i < cnt; i++) a[i] = dv.getFloat32(off + 4 * i, true); off += 4 * cnt; d[name] = a; }
-    else if (enc === "f2" || enc === "f2s") { const u = u16(cnt), a = new Float32Array(cnt), sc = enc === "f2s" ? 1 / p.scale : 1; for (let i = 0; i < cnt; i++) a[i] = f16[u[i]] * sc; d[name] = a; if (enc === "f2") d.h16[name] = u; }
+    else if (enc === "f2") { const u = u16(cnt); lazyHalf(d, name, u); d.h16[name] = u; }
+    else if (enc === "f2s") { const u = u16(cnt), a = new Float32Array(cnt), sc = 1 / p.scale; for (let i = 0; i < cnt; i++) a[i] = f16[u[i]] * sc; d[name] = a; }
     else if (enc === "q16") { const u = u16(cnt), a = new Float32Array(cnt); for (let i = 0; i < n; i++) for (let c = 0; c < per; c++) a[i * per + c] = p.lo[c] + u[i * per + c] / 65535 * (p.hi[c] - p.lo[c]); d[name] = a; }
     else if (enc === "cells") {
       const K = shape[0], C = per / K, mb = Math.ceil(n / 8), mbp = mb + ((4 - (mb % 4)) % 4), masks = [];
@@ -268,7 +273,7 @@ function decodeCompact(buf, hdr, hl, ver) {
       for (let k = 0; k < K; k++) { const m = masks[k]; need(2 * C * (p.counts ? p.counts[k] : 0)); let c = 0;
         for (let i = 0; i < n; i++) if (m[i >> 3] & (1 << (i & 7))) { for (let j = 0; j < C; j++) u[(i * K + k) * C + j] = dv.getUint16(off + 2 * (c * C + j), true); c++; }
         if (!p.counts || c !== p.counts[k]) throw fail("format", `Compact model: field ${name} control ${k} row count does not match the header.`); off += 2 * c * C; }
-      const a = new Float32Array(cnt); for (let i = 0; i < cnt; i++) a[i] = f16[u[i]]; d[name] = a; d.h16[name] = u;
+      lazyHalf(d, name, u); d.h16[name] = u;
     } else throw fail("format", "Compact model: unknown field encoding " + enc);
     align();
   }
@@ -280,8 +285,12 @@ async function fetchModel(url, onProgress) {
   if (!resp.ok) throw fail("http", `Could not load the model (${resp.status} ${resp.statusText}) from ${url}`);
   const total = +resp.headers.get("content-length") || 0;
   if (!resp.body || !resp.body.getReader) return new Uint8Array(await resp.arrayBuffer());
-  const rd = resp.body.getReader(), parts = []; let got = 0;
-  for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; if (total && onProgress) onProgress(got / total); }
+  const rd = resp.body.getReader(); let parts = null, one = total > 0 ? new Uint8Array(total) : null, got = 0;
+  if (!one) parts = [];
+  for (;;) { const { done, value } = await rd.read(); if (done) break;
+    if (one && got + value.length > one.length) { parts = [one.subarray(0, got)]; one = null; }   // more than announced: collect the parts after all
+    if (one) one.set(value, got); else parts.push(value); got += value.length; if (total && onProgress) onProgress(got / total); }
+  if (one) return got === one.length ? one : one.subarray(0, got);
   const buf = new Uint8Array(got); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; } return buf;
 }
 
@@ -415,6 +424,13 @@ ivec2 tx(int t) { return ivec2(t & 2047, t >> 11); }` + SPLAT_OUT + `
 void main() { int i = int(aIdx); vec4 p0 = texelFetch(tP0, tx(i), 0), p1 = texelFetch(tP1, tx(i), 0);
   if (p1.z < 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
   float r = floor(p1.z / 256.0), b = floor(p1.w / 256.0); splat(p0.xy, p0.zw, p1.xy, vec4(r, p1.z - 256.0 * r, b, p1.w - 256.0 * b)); }`;
+// (lf_perf) a software WebGL (SwiftShader: what Chrome uses on a blocklisted or missing GPU; Mesa llvmpipe) pays per instance, so it draws the splats
+// non-instanced (5-9x faster there, same pixels). Hardware GPUs keep instancing (measured equal on an integrated Radeon). options.instanced: true / false forces.
+function softwareGL(gl) { try { const e = gl.getExtension("WEBGL_debug_renderer_info"), r = String(gl.getParameter(e ? e.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || "");
+  return /swiftshader|llvmpipe|softpipe|software/i.test(r); } catch (err) { return false; } }
+// (lf_perf) the same splat program without instancing: 6 vertices per splat (the strip's two triangles 0 1 2, 2 1 3), the Gaussian index from the order texture
+const VS_SPLAT_NI = VS_SPLAT.replace("layout(location=0) in vec2 aQuad; layout(location=1) in uint aIdx;", "uniform highp usampler2D tOrd; uniform float uE; vec2 aQuad; uint aIdx;")
+  .replace("void main() { int i = int(aIdx);", "void main() { int vi = gl_VertexID, s = vi / 6, c = vi - 6 * s; c = c < 3 ? c : c == 3 ? 2 : c == 4 ? 1 : 3; aQuad = vec2((c & 1) == 1 ? uE : -uE, c >= 2 ? uE : -uE); aIdx = texelFetch(tOrd, ivec2(s & 2047, s >> 11), 0).r; int i = int(aIdx);");
 
 const fsFor = ext => (ext === 4 ? FS : FS.replace("A < -4.0", "A < -" + ext.toFixed(4)));   // render.quadExtent
 // render extras: a full-screen triangle (background plate, post) and a glint quad (catchlights)
@@ -471,42 +487,100 @@ void main() { vec2 q = (vUv - 0.5) * uAsp; float v = 1.0 - uVig * smoothstep(0.2
 const VS_GLINT = GLSL_HEAD + `uniform vec2 uC, uR; uniform float uK; out vec2 vQ; void main() { vec2 q = vec2((gl_VertexID & 1) == 1 ? 1.0 : -1.0, gl_VertexID >= 2 ? 1.0 : -1.0) * uK; vQ = q; gl_Position = vec4(uC + q * uR, 0.0, 1.0); }`;
 const FS_GLINT = GLSL_HEAD + `in vec2 vQ; out vec4 o; uniform vec3 uCol; uniform float uI, uHalo; void main() { float r2 = dot(vQ, vQ); float k = exp(-0.5 * r2) + uHalo * exp(-0.5 * r2 / 9.0); o = vec4(uCol * uI * k, 1.0); }`;   // additive
 
-// Depth order of the visible Gaussians, far to near: the position and culling half of evaluate() (same arithmetic, same 16-bit counting sort,
-// so the order is identical), without colour. Self-contained: it is also the body of the sort worker (see sortWorker).
-// S: { n, Km, Ko, mean, hw|null, op, fixedLook, alpha0, motH|motF, ocH|ocF, H (half -> float table), counts, dep, idx }
+// (lf_perf) sortPrep: per control one float32 motion column (values exactly H[motH] / motF), all n rows when the control moves at least a quarter of the
+// Gaussians (zeros included: the sum adds the same terms as before), else only the rows it moves (a skipped term is b x 0, which leaves the sum as it is);
+// the blink control's column for the sweep; per Gaussian with a colour / opacity term the largest |opacity coefficient| (bounds its opacity: see sortSplats).
+// A morph pair (S.morph = { A, B, t }, each { mean, hw, op, motH|motF, ocH|ocF }) gets one column per source over the rows either moves.
+// Pure function of S, run on the first sort and again if the motion source changes. Also runs inside the sort worker.
+export function sortPrep(S) {
+  const { n, Km, Ko, H, fixedLook } = S, M = S.morph, src = M ? [M.A, M.B] : [S], ns = src.length, cnt = new Int32Array(Km), cols = [], pos = new Int32Array(Km);
+  for (let i = 0, p = 0; i < n; i++) for (let k = 0; k < Km; k++, p += 3) {   // each control's moving rows (a half reads 0 exactly when its bits are +-0; a morph pair: rows A or B moves)
+    for (const Z of src) { const mh = Z.motH, mf = Z.motF; if (mf ? (mf[p] !== 0 || mf[p + 1] !== 0 || mf[p + 2] !== 0) : ((mh[p] | mh[p + 1] | mh[p + 2]) & 0x7fff) !== 0) { cnt[k]++; break; } } }
+  for (let k = 0; k < Km; k++) { const dense = cnt[k] * 4 >= n, L = dense ? n : cnt[k]; cols.push({ r: dense ? null : new Int32Array(L), d: src.map(() => new Float32Array(3 * L)), m: ns > 1 ? new Float32Array(3 * L) : null, t: NaN }); }
+  const bk = S.bs ? S.bs.k : -1, bm = bk >= 0 ? src.map(() => new Float32Array(3 * n)) : null;
+  for (let i = 0, p = 0; i < n; i++) for (let k = 0; k < Km; k++, p += 3) {
+    const c = cols[k]; let j;
+    if (!c.r) j = 3 * i;
+    else { let z = true; for (const Z of src) { const mh = Z.motH, mf = Z.motF; if (mf ? (mf[p] !== 0 || mf[p + 1] !== 0 || mf[p + 2] !== 0) : ((mh[p] | mh[p + 1] | mh[p + 2]) & 0x7fff) !== 0) z = false; } if (z) { if (k !== bk) continue; j = -1; }
+      else { const q = pos[k]++; c.r[q] = i; j = 3 * q; } }
+    for (let e = 0; e < ns; e++) { const Z = src[e], mh = Z.motH, mf = Z.motF, x = mf ? mf[p] : H[mh[p]], y = mf ? mf[p + 1] : H[mh[p + 1]], z = mf ? mf[p + 2] : H[mh[p + 2]];
+      if (j >= 0) { const d = c.d[e]; d[j] = x; d[j + 1] = y; d[j + 2] = z; } if (k === bk) { const b = bm[e]; b[3 * i] = x; b[3 * i + 1] = y; b[3 * i + 2] = z; } }
+  }
+  const ocMax = new Float32Array(n);
+  for (let i = 0; i < n; i++) { if (fixedLook[i]) continue; let mx = 0;
+    for (const Z of src) { const oh = Z.ocH, of = Z.ocF; for (let k = 0, o = i * Ko; k < Ko; k++) { const v = Math.abs(of ? of[o + k] : H[oh[o + k]]); if (v !== v) mx = Infinity; else if (v > mx) mx = v; } }
+    ocMax[i] = mx; }
+  S.cols = cols; S.bmS = bm; S.bm = bm ? (ns > 1 ? new Float32Array(3 * n) : bm[0]) : null; S.bmT = NaN; S.ocMax = ocMax;
+  S.X = new Float64Array(n); S.Y = new Float64Array(n); S.Z = new Float64Array(n); S.keys = new Uint16Array(n); S.tmp = new Int32Array(n);
+  if (M) { S.mm = new Float32Array(3 * n); S.mo = new Float32Array(n); S.mh = M.A.hw && M.B.hw ? new Float32Array(n) : null; S.mt = NaN; }
+  S.prepFor = M ? M.A : S.motF || S.motH;
+}
+// Depth order of the visible Gaussians, far to near: the position and culling half of evaluate() (same arithmetic, same 16-bit keys, sorted stably, so the
+// order is identical), without colour. Self-contained with sortPrep: both are also the body of the sort worker (see sortWorker).
+// S: { n, Km, Ko, mean, hw|null, op, fixedLook, alpha0, motH|motF, ocH|ocF, H (half -> float table), counts, dep, idx, morph? }
 // F: { wm, wo (Float32Array weights), head, Q (9, row-major), piv, zf, r2 (view row 2: x, y, z, t), cam? (render.sort "radial": camera position; the key is the distance
 // to it instead of the view depth) }. Writes `out`, returns the count.
-function sortSplats(S, F, out) {
-  const { n, Km, Ko, mean, hw, op, fixedLook, alpha0, motH, motF, ocH, ocF, H, counts, dep, idx } = S, wm = F.wm, wo = F.wo;
+// Morph pair (S.morph = { A, B, t }: t is the sort's own t): exactly morphSortData's blend (A's own arrays at t <= 0, B's at t >= 1, float32 a + t (b - a) between).
+export function sortSplats(S, F, out) {
+  const M = S.morph; if (S.prepFor !== (M ? M.A : S.motF || S.motH)) sortPrep(S);
+  const { n, Km, Ko, fixedLook, H, counts, dep, idx, X, Y, Z, cols, ocMax } = S, wm = F.wm, wo = F.wo;
+  const t = M ? M.t : 0, pick = M ? (t <= 0 ? 0 : t >= 1 ? 1 : -1) : 0, mix = M && pick < 0;
+  let mean = S.mean, hw = S.hw, op = S.op;
+  if (M) { const A = M.A, B = M.B;
+    if (!mix) { const P = pick ? B : A; mean = P.mean; op = P.op; hw = A.hw && B.hw ? P.hw : A.hw || B.hw; }
+    else { if (S.mt !== t) { const L = (a, b, o) => { for (let i = 0; i < a.length; i++) o[i] = a[i] + t * (b[i] - a[i]); }; L(A.mean, B.mean, S.mm); L(A.op, B.op, S.mo); if (S.mh) L(A.hw, B.hw, S.mh); S.mt = t; }
+      mean = S.mm; op = S.mo; hw = S.mh || A.hw || B.hw; } }
+  const OC = M ? (pick === 1 ? M.B : M.A) : S, ocH = OC.ocH, ocF = OC.ocF, ocHB = mix ? M.B.ocH : null, ocFB = mix ? M.B.ocF : null;
+  const ocv = mix ? (o => { const a = ocF ? ocF[o] : H[ocH[o]], b = ocFB ? ocFB[o] : H[ocHB[o]]; return Math.fround(a + t * (b - a)); }) : null;   // the blended opacity coefficient, as morphSortData stores it
+  const colOf = k => { const c = cols[k]; if (!M) return c.d[0]; if (!mix) return c.d[pick]; if (c.t !== t) { const a = c.d[0], b = c.d[1], m = c.m; for (let j = 0; j < m.length; j++) m[j] = a[j] + t * (b[j] - a[j]); c.t = t; } return c.m; };
   const bs = S.bs, bk = bs ? bs.k : -1, bw = bk >= 0 ? wm[bk] : 0, sweep = bk >= 0 && bw > 0 && bw < 1;   // blink sweep (as evalSplat; same formula as blinkSweepWeight)
-  const actM = [], actO = []; for (let k = 0; k < Km; k++) if (wm[k] !== 0) actM.push(k); for (let k = 0; k < Ko; k++) if (wo[k] !== 0) actO.push(k);
-  const nM = actM.length, nO = actO.length, head = !!F.head && !!hw, Q = F.Q, P = F.piv, zfx = F.zf[0], zfy = F.zf[1], zfz = F.zf[2];
+  let bm = S.bm; if (sweep && M) { if (!mix) bm = S.bmS[pick]; else { if (S.bmT !== t) { const a = S.bmS[0], b = S.bmS[1]; for (let j = 0; j < bm.length; j++) bm[j] = a[j] + t * (b[j] - a[j]); S.bmT = t; } } }
+  const actO = []; for (let k = 0; k < Ko; k++) if (wo[k] !== 0) actO.push(k);
+  let wAbs = sweep && bk < Ko ? 1 : 0; for (const k of actO) wAbs += Math.abs(wo[k]);   // |the opacity terms| <= wAbs x ocMax (|dl| < 1)
+  const nO = actO.length, head = !!F.head && !!hw, Q = F.Q, P = F.piv, zfx = F.zf[0], zfy = F.zf[1], zfz = F.zf[2];
   const r2x = F.r2[0], r2y = F.r2[1], r2z = F.r2[2], t2 = F.r2[3], C = F.cam || null; let m = 0, dmin = 1e9, dmax = -1e9;
+  const P0 = head ? P[0] : 0, P1 = head ? P[1] : 0, P2 = head ? P[2] : 0, Q0 = head ? Q[0] : 0, Q1 = head ? Q[1] : 0, Q2 = head ? Q[2] : 0, Q3 = head ? Q[3] : 0, Q4 = head ? Q[4] : 0, Q5 = head ? Q[5] : 0, Q6 = head ? Q[6] : 0, Q7 = head ? Q[7] : 0, Q8 = head ? Q[8] : 0;
+  for (let i = 0, i3 = 0; i < n; i++, i3 += 3) { X[i] = mean[i3]; Y[i] = mean[i3 + 1]; Z[i] = mean[i3 + 2]; }
+  for (let k = 0; k < Km; k++) { const b = wm[k]; if (b === 0) continue; const d = colOf(k), r = cols[k].r;   // controls in index order: per Gaussian the same sum as before
+    if (!r) for (let i = 0, j = 0; i < n; i++, j += 3) { X[i] += b * d[j]; Y[i] += b * d[j + 1]; Z[i] += b * d[j + 2]; }
+    else for (let q = 0, j = 0; q < r.length; q++, j += 3) { const i = r[q]; X[i] += b * d[j]; Y[i] += b * d[j + 1]; Z[i] += b * d[j + 2]; } }
   for (let i = 0; i < n; i++) {
-    const i3 = i * 3; let x = mean[i3], y = mean[i3 + 1], z = mean[i3 + 2], o = i * Km * 3;
-    if (motF) for (let q = 0; q < nM; q++) { const k = actM[q], b = wm[k], p = o + k * 3; x += b * motF[p]; y += b * motF[p + 1]; z += b * motF[p + 2]; }
-    else for (let q = 0; q < nM; q++) { const k = actM[q], b = wm[k], p = o + k * 3; x += b * H[motH[p]]; y += b * H[motH[p + 1]]; z += b * H[motH[p + 2]]; }
-    let a, dl = 0;
-    if (sweep) { const p = o + bk * 3, mx = motF ? motF[p] : H[motH[p]], my = motF ? motF[p + 1] : H[motH[p + 1]], mz = motF ? motF[p + 2] : H[motH[p + 2]], E = bs.eyes, x0 = mean[i3];
+    const i3 = i * 3; let x = X[i], y = Y[i], z = Z[i], dl = 0, cut;
+    if (sweep) { const mx = bm[i3], my = bm[i3 + 1], mz = bm[i3 + 2], E = bs.eyes, x0 = mean[i3];
       const e = Math.abs(x0 - E[0][0]) <= Math.abs(x0 - E[1][0]) ? E[0] : E[1]; let h = (e[1] - (mean[i3 + 1] + bs.mot * my)) / (e[1] - e[2]); h = h < 0 ? 0 : h > 1 ? 1 : h;
       let u = ((1 + bs.soft) * bw - h) / bs.soft; u = u < 0 ? 0 : u > 1 ? 1 : u; dl = u * u * (3 - 2 * u) - bw; x += dl * mx; y += dl * my; z += dl * mz; }
-    if (fixedLook[i]) a = alpha0[i]; else { let ov = op[i]; o = i * Ko; for (let q = 0; q < nO; q++) { const k = actO[q]; ov += wo[k] * (ocF ? ocF[o + k] : H[ocH[o + k]]); } if (dl !== 0 && bk < Ko) ov += dl * (ocF ? ocF[o + bk] : H[ocH[o + bk]]); a = 1 / (1 + Math.exp(-ov)); }
-    if (a < 0.004) continue;
-    const hwi = head ? hw[i] : 0; if (hwi > 0) { const px = x - P[0], py = y - P[1], pz = z - P[2]; x += hwi * (P[0] + Q[0] * px + Q[3] * py + Q[6] * pz - x + zfx); y += hwi * (P[1] + Q[1] * px + Q[4] * py + Q[7] * pz - y + zfy); z += hwi * (P[2] + Q[2] * px + Q[5] * py + Q[8] * pz - z + zfz); }
+    // opacity cut a = 1 / (1 + exp(-ov)) < 0.004, i.e. ov < -ln 249 = -5.51745: decided without exp() away from it (the bound), exactly near it
+    const o0 = op[i];
+    if (fixedLook[i]) cut = o0 < -5.5175 ? true : o0 > -5.5174 ? false : 1 / (1 + Math.exp(-o0)) < 0.004;
+    else if (o0 - wAbs * ocMax[i] > -5.5173) cut = false;
+    else { let ov = o0; const o = i * Ko; for (let q = 0; q < nO; q++) { const k = actO[q]; ov += wo[k] * (mix ? ocv(o + k) : ocF ? ocF[o + k] : H[ocH[o + k]]); } if (dl !== 0 && bk < Ko) ov += dl * (mix ? ocv(o + bk) : ocF ? ocF[o + bk] : H[ocH[o + bk]]);
+      cut = ov < -5.5175 ? true : ov > -5.5174 ? false : 1 / (1 + Math.exp(-ov)) < 0.004; }
+    if (cut) continue;
+    const hwi = head ? hw[i] : 0; if (hwi > 0) { const px = x - P0, py = y - P1, pz = z - P2; x += hwi * (P0 + Q0 * px + Q3 * py + Q6 * pz - x + zfx); y += hwi * (P1 + Q1 * px + Q4 * py + Q7 * pz - y + zfy); z += hwi * (P2 + Q2 * px + Q5 * py + Q8 * pz - z + zfz); }
     let d = r2x * x + r2y * y + r2z * z + t2; if (d < 0.2) continue;
     if (C) d = Math.hypot(x - C[0], y - C[1], z - C[2]);
     idx[m] = i; dep[m] = d; if (d < dmin) dmin = d; if (d > dmax) dmax = d; m++;
   }
-  counts.fill(0); const sc = 65535 / Math.max(dmax - dmin, 1e-6);
+  const sc = 65535 / Math.max(dmax - dmin, 1e-6);
+  if (m < 24576) {   // few: stable LSD radix on the same 16-bit keys (low byte, then high byte) = the counting sort's order, without its 65,536-bucket passes
+    const key = S.keys, tmp = S.tmp, c0 = counts.subarray(0, 256), c1 = counts.subarray(256, 512); c0.fill(0); c1.fill(0);
+    for (let j = 0; j < m; j++) { const k = 65535 - ((dep[j] - dmin) * sc | 0); key[j] = k; c0[k & 255]++; c1[k >> 8]++; }
+    let a0 = 0, a1 = 0; for (let k = 0; k < 256; k++) { const u = c0[k], v = c1[k]; c0[k] = a0; a0 += u; c1[k] = a1; a1 += v; }
+    for (let j = 0; j < m; j++) tmp[c0[key[j] & 255]++] = j;
+    for (let q = 0; q < m; q++) { const j = tmp[q]; out[c1[key[j] >> 8]++] = idx[j]; }
+    return m;
+  }
+  counts.fill(0);
   for (let j = 0; j < m; j++) { const k = 65535 - ((dep[j] - dmin) * sc | 0); dep[j] = k; counts[k]++; }
   let acc = 0; for (let k = 0; k < 65536; k++) { const c = counts[k]; counts[k] = acc; acc += c; }
   for (let j = 0; j < m; j++) out[counts[dep[j]]++] = idx[j];
   return m;
 }
 // The sort worker: sortSplats in a worker started from a blob: URL (the module stays one file, no build step). Message in: { init: S } once,
-// then { gen, F, buf }; out: { gen, buf, m, ms } with the buffer handed back (transferred both ways).
+// then { gen, F, buf } (and { morphT } for a morph pair); out: { gen, buf, m, ms } with the buffer handed back (transferred both ways).
 function sortWorker(S) {
-  const src = "const sortSplats = " + sortSplats.toString() + ";\nlet S = null;\nonmessage = e => { const d = e.data; if (d.init) { S = d.init; S.counts = new Uint32Array(65536); S.dep = new Float32Array(S.n); S.idx = new Int32Array(S.n); return; }\n" +
+  const src = "const sortPrep = " + sortPrep.toString() + ";\nconst sortSplats = " + sortSplats.toString() + ";\nlet S = null;\nonmessage = e => { const d = e.data; if (d.init) { S = d.init; S.counts = new Uint32Array(65536); S.dep = new Float32Array(S.n); S.idx = new Int32Array(S.n); return; }\n" +
+    "  if (d.morphT !== undefined) { if (S.morph) S.morph.t = d.morphT; return; }\n" +
     "  const t0 = performance.now(), m = sortSplats(S, d.F, d.buf); postMessage({ gen: d.gen, buf: d.buf, m, ms: performance.now() - t0 }, [d.buf.buffer]); };";
   const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
   try { const w = new Worker(url); w.postMessage({ init: S }); return { w, url }; } catch (e) { URL.revokeObjectURL(url); return null; }
@@ -1577,7 +1651,8 @@ async function create(canvas, options = {}) {
   const fixedLook = new Uint8Array(nG), alpha0 = new Float64Array(nG);
   // evaluation shortcuts that do not change a single bit of the result: (1) only the coefficients whose weight is not zero this frame are looped over (at rest that is the gaze pair, in speech two
   // to four of nine); (2) Gaussians whose colour and opacity do not depend on any control (9 in 10) skip those loops and use an opacity computed once.
-  for (let i = 0; i < nG; i++) { let z = 1; for (let k = 0, o = i * D.Ko; k < D.Ko; k++) if (D.oc[o + k] !== 0) { z = 0; break; } if (z) for (let k = 0, o = i * D.Kc * 3, e = o + D.Kc * 3; o < e; o++) if (D.cc[o] !== 0) { z = 0; break; } if (z && DB) { for (let k = 0, o = i * DB.Ko; k < DB.Ko; k++) if (DB.oc[o + k] !== 0) { z = 0; break; } if (z) for (let k = 0, o = i * DB.Kc * 3, e = o + DB.Kc * 3; o < e; o++) if (DB.cc[o] !== 0) { z = 0; break; } }
+  const nzOc = nzOf(D, "oc"), nzCc = nzOf(D, "cc"), nzOcB = DB ? nzOf(DB, "oc") : null, nzCcB = DB ? nzOf(DB, "cc") : null;
+  for (let i = 0; i < nG; i++) { let z = 1; for (let k = 0, o = i * D.Ko; k < D.Ko; k++) if (nzOc(o + k)) { z = 0; break; } if (z) for (let k = 0, o = i * D.Kc * 3, e = o + D.Kc * 3; o < e; o++) if (nzCc(o)) { z = 0; break; } if (z && DB) { for (let k = 0, o = i * DB.Ko; k < DB.Ko; k++) if (nzOcB(o + k)) { z = 0; break; } if (z) for (let k = 0, o = i * DB.Kc * 3, e = o + DB.Kc * 3; o < e; o++) if (nzCcB(o)) { z = 0; break; } }
     fixedLook[i] = z; alpha0[i] = 1 / (1 + Math.exp(-D.op[i])); }
   const PUPILS = BS ? findPupils(D, BS, alpha0, controlNames.indexOf("gazeX"), Km) : null;
   // controls whose trained track column is flat (max - min < 1e-6: e.g. TRAIN's expression controls in a base-only finish view) but that DO move something
@@ -1585,8 +1660,9 @@ async function create(canvas, options = {}) {
   // setup frees the arrays; only the flat columns are scanned. Every existing model (v21b, v22: no such column) is unchanged.
   const FLAT_MOVES = (() => { const out = new Set(); if (!named || !Array.isArray(rig.track) || !rig.track.length) return out; const tr = rig.track;
     for (let j = Ks; j < Math.min(Km, tr[0].length); j++) { let a = Infinity, b = -Infinity; for (const r of tr) { if (r[j] < a) a = r[j]; if (r[j] > b) b = r[j]; } if (!(b - a < 1e-6)) continue;
-      let mv = false; for (let i = 0; i < nG && !mv; i++) { const o = (i * Km + j) * 3; if (D.mot[o] !== 0 || D.mot[o + 1] !== 0 || D.mot[o + 2] !== 0) mv = true;
-        if (!mv && j < D.Kc) { const q = (i * D.Kc + j) * 3; if (D.cc[q] !== 0 || D.cc[q + 1] !== 0 || D.cc[q + 2] !== 0) mv = true; } if (!mv && j < D.Ko && D.oc[i * D.Ko + j] !== 0) mv = true; }
+      const nzM = nzOf(D, "mot"), nzC = nzOf(D, "cc"), nzO = nzOf(D, "oc");
+      let mv = false; for (let i = 0; i < nG && !mv; i++) { const o = (i * Km + j) * 3; if (nzM(o) || nzM(o + 1) || nzM(o + 2)) mv = true;
+        if (!mv && j < D.Kc) { const q = (i * D.Kc + j) * 3; if (nzC(q) || nzC(q + 1) || nzC(q + 2)) mv = true; } if (!mv && j < D.Ko && nzO(i * D.Ko + j)) mv = true; }
       if (mv) out.add(j); }
     return out; })();   // catchlight eye centres (before the GPU setup frees the base colours)
   function cpuSetup() {                                          // the prototype's renderer (ported)
@@ -1641,10 +1717,11 @@ async function create(canvas, options = {}) {
   // ---- the GPU renderer (see VS_GPU and sortSplats). Returns null when this device or model cannot take it; the CPU renderer is used then.
   function gpuSetup() {
     const TW = 2048, maxRows = gl.getParameter(gl.MAX_TEXTURE_SIZE), Kc = D.Kc, Ko = D.Ko, Kl = Math.max(Kc, Ko), H16 = D.h16 || {};
-    if (!(Km <= 64 && Kl <= 64) || !D.rest || D.rest.length !== nG * 24) return null;
+    if (!(Km <= 64 && Kl <= 64) || !(H16.rest || D.rest) || (H16.rest || D.rest).length !== nG * 24) return null;
     const rows = t => Math.max(1, Math.ceil(t / TW));
     const rowM = new Int32Array(nG).fill(-1), rowL = new Int32Array(nG).fill(-1); let nm = 0, nl = 0;
-    for (let i = 0; i < nG; i++) { for (let o = i * Km * 3, e = o + Km * 3; o < e; o++) if (D.mot[o] !== 0 || (DB && DB.mot[o] !== 0)) { rowM[i] = nm++; break; } if (!fixedLook[i]) rowL[i] = nl++; }
+    const nzM = nzOf(D, "mot"), nzMB = DB ? nzOf(DB, "mot") : null;
+    for (let i = 0; i < nG; i++) { for (let o = i * Km * 3, e = o + Km * 3; o < e; o++) if (nzM(o) || (DB && nzMB(o))) { rowM[i] = nm++; break; } if (!fixedLook[i]) rowL[i] = nl++; }
     if (Math.max(rows(nG * 6), rows(nG * 4), rows(nm * Km), rows(nl * Kl)) > maxRows) return null;
     const textures = [];
     let pre = null;                                              // the evaluation pre-pass: needs float render targets (EXT_color_buffer_float)
@@ -1657,7 +1734,11 @@ async function create(canvas, options = {}) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, outs[0], 0); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, outs[1], 0);
         gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]); const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE; gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         if (ok) { gl.useProgram(Ps); gl.uniform1i(gl.getUniformLocation(Ps, "tP0"), 4); gl.uniform1i(gl.getUniformLocation(Ps, "tP1"), 5);
-          pre = { Pe, Ps, fbo, h, uVp: gl.getUniformLocation(Ps, "uVp"), evao: gl.createVertexArray() }; }
+          pre = { Pe, Ps, fbo, h, uVp: gl.getUniformLocation(Ps, "uVp"), evao: gl.createVertexArray() };
+          if (options.instanced === false || (options.instanced !== true && softwareGL(gl))) { try { const Pn = link(VS_SPLAT_NI, FSX), ot = gl.createTexture(); gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, ot); textures.push(ot);
+            for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST]]) gl.texParameteri(gl.TEXTURE_2D, k, v); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32UI, TW, h);
+            gl.useProgram(Pn); gl.uniform1i(gl.getUniformLocation(Pn, "tP0"), 4); gl.uniform1i(gl.getUniformLocation(Pn, "tP1"), 5); gl.uniform1i(gl.getUniformLocation(Pn, "tOrd"), 6); gl.uniform1f(gl.getUniformLocation(Pn, "uE"), Math.fround(Math.sqrt(QEXT)));
+            pre.ni = { P: Pn, uVp: gl.getUniformLocation(Pn, "uVp"), tex: ot }; } catch (e) { pre.ni = null; } } }
       } catch (e) { pre = null; }
     }
     const IX = pre ? (jj, i, N) => jj * N + i : (jj, i, N, J) => i * J + jj;   // texel of plane jj of item i (see VS_GPU / FS_EVAL)
@@ -1667,7 +1748,8 @@ async function create(canvas, options = {}) {
       for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.texImage2D(gl.TEXTURE_2D, 0, half ? gl.RGBA16F : gl.RGBA32F, TW, data.length / 4 / TW, 0, gl.RGBA, half ? gl.HALF_FLOAT : gl.FLOAT, data);
     };
-    const MS = DB ? { A: { mean: D.mean, hw: head ? head.hw : null, op: D.op, mot: D.mot, oc: D.oc }, B: { mean: DB.mean, hw: DB.hw || (head ? head.hw : null), op: DB.op, mot: DB.mot, oc: DB.oc } } : null;   // (morph) float copies for the sort
+    const src_ = (X, h) => ({ mean: X.mean, op: X.op, motH: h.mot || null, motF: h.mot ? null : X.mot, ocH: h.oc || null, ocF: h.oc ? null : X.oc });   // (morph) the sort's sources: each model's own arrays
+    const MS = DB ? { A: Object.assign(src_(D, H16), { hw: head ? head.hw : null }), B: Object.assign(src_(DB, DB.h16 || {}), { hw: DB.hw || (head ? head.hw : null) }) } : null;
     const upTex = (D, H16, hw, u0) => {                              // the four model textures of D on units u0 .. u0 + 3 (u0 = 8: the morph pair's B)
     const geo = buf(false, nG * 4), { mean, cov, op, dc } = D;
     for (let i = 0; i < nG; i++) {
@@ -1703,9 +1785,9 @@ async function create(canvas, options = {}) {
     const va = gl.createVertexArray(); gl.bindVertexArray(va); gl.bindBuffer(gl.ARRAY_BUFFER, qb); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     const ob = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ob); gl.bufferData(gl.ARRAY_BUFFER, nG * 4, gl.DYNAMIC_DRAW);   // the depth order: one Gaussian index per instance
     gl.enableVertexAttribArray(1); gl.vertexAttribIPointer(1, 1, gl.UNSIGNED_INT, 4, 0); gl.vertexAttribDivisor(1, 1); gl.bindVertexArray(null);
-    const SS = { n: nG, Km, Ko, mean, hw, op, fixedLook, alpha0, motH: mH ? H16.mot : null, motF: mH ? null : D.mot, ocH: H16.oc || null, ocF: H16.oc ? null : D.oc, H: halfTable(), bs: BS };
-    const r = { P: Pg, pre, U, vao: va, ob, textures, S: Object.assign({ counts: new Uint32Array(65536), dep: new Float32Array(nG), idx: new Int32Array(nG) }, SS), out: new Uint32Array(nG),
-      morph: DB ? { t: 0, A: MS.A, B: MS.B, base: SS, at: 0, timer: 0 } : null, wk: null, wbuf: new Uint32Array(nG), inflight: null, queued: null, gen: 0, sortMs: 0, nMain: 0, nWorker: 0, wpad: [new Float32Array(64), new Float32Array(64), new Float32Array(64)], hq: new Float32Array(9) };
+    const SS = { n: nG, Km, Ko, mean, hw, op, fixedLook, alpha0, motH: mH ? H16.mot : null, motF: mH ? null : D.mot, ocH: H16.oc || null, ocF: H16.oc ? null : D.oc, H: halfTable(), bs: BS, morph: MS ? { A: MS.A, B: MS.B, t: 0 } : null };
+    const r = { P: Pg, pre, U, vao: va, ob, textures, S: Object.assign({ counts: new Uint32Array(65536), dep: new Float32Array(nG), idx: new Int32Array(nG) }, SS), out: new Uint32Array(TW * rows(nG)),
+      morph: DB ? { t: 0, at: 0, timer: 0 } : null, wk: null, wbuf: new Uint32Array(TW * rows(nG)), inflight: null, queued: null, gen: 0, sortMs: 0, nMain: 0, nWorker: 0, wpad: [new Float32Array(64), new Float32Array(64), new Float32Array(64)], hq: new Float32Array(9) };
     if (options.sortWorker !== false && typeof Worker !== "undefined" && typeof Blob !== "undefined") {
       r.wk = sortWorker(SS);
       if (r.wk) {
@@ -1713,7 +1795,7 @@ async function create(canvas, options = {}) {
         r.wk.w.onerror = () => { const f = r.inflight; r.inflight = null; if (r.wk) { r.wk.w.terminate(); URL.revokeObjectURL(r.wk.url); } r.wk = null; lastSig = null; if (!destroyed) dirty = true; };   // no worker: every frame sorts on the main thread
       }
     }
-    D.cov = D.dc = D.rest = D.cc = null; if (mH && !DB) D.mot = null; if (H16.oc && !DB) D.oc = null; if (DB) DB.cov = DB.dc = DB.rest = DB.cc = null; D.h16 = { mot: H16.mot, oc: H16.oc };   // now on the GPU: free the main thread's copies
+    D.cov = D.dc = D.rest = D.cc = null; if (mH && (!DB || MS.B.motH)) D.mot = null; if (H16.oc && (!DB || MS.B.ocH)) D.oc = null; if (DB) { DB.cov = DB.dc = DB.rest = DB.cc = null; if (MS.B.motH) DB.mot = null; if (MS.B.ocH) DB.oc = null; } D.h16 = { mot: H16.mot, oc: H16.oc };   // now on the GPU: free the main thread's copies
     return r;
   }
   const want = options.renderer === "cpu" || options.renderer === "gpu" ? options.renderer : "auto";
@@ -1958,19 +2040,23 @@ async function create(canvas, options = {}) {
     if (F.Q) { r.hq.set(F.Q); gl.uniformMatrix3fv(U.uHQ, false, r.hq); gl.uniform3f(U.uZf, F.zf[0], F.zf[1], F.zf[2]); }
     if (pre) {                                                   // pre-pass: one fragment per Gaussian
       gl.bindFramebuffer(gl.FRAMEBUFFER, pre.fbo); gl.viewport(0, 0, 2048, pre.h); gl.disable(gl.BLEND); gl.bindVertexArray(pre.evao); gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); gl.enable(gl.BLEND); gl.useProgram(pre.Ps); gl.uniform2f(pre.uVp, T.w, T.h);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); gl.enable(gl.BLEND); gl.useProgram(pre.ni ? pre.ni.P : pre.Ps); gl.uniform2f(pre.ni ? pre.ni.uVp : pre.uVp, T.w, T.h);
     }
     if (!xOn()) { const [cr, cg, cb] = hexRgb(f.bg); gl.clearColor(cr, cg, cb, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
-    else { beginFrame(T, f.bg, f.V); gl.useProgram(pre ? pre.Ps : r.P); }
-    gl.bindVertexArray(r.vao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, m);
+    else { beginFrame(T, f.bg, f.V); gl.useProgram(pre ? (pre.ni ? pre.ni.P : pre.Ps) : r.P); }
+    if (pre && pre.ni) { gl.bindVertexArray(pre.evao); gl.drawArrays(gl.TRIANGLES, 0, 6 * m); } else { gl.bindVertexArray(r.vao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, m); }
     if (xOn()) endFrame(T, f.V, f.pos);
+  }
+  function upOrder(buf, m) {                                     // the depth order to the GPU: the order texture (non-instanced splats) or the instance buffer
+    const ni = R.pre && R.pre.ni; if (ni) { if (m > 0) { gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, ni.tex); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2048, Math.ceil(m / 2048), gl.RED_INTEGER, gl.UNSIGNED_INT, buf, 0); } return; }
+    gl.bindBuffer(gl.ARRAY_BUFFER, R.ob); gl.bufferSubData(gl.ARRAY_BUFFER, 0, buf, 0, m);
   }
   function xOn() { const s = +RS.splatScale; return !!(RS.catchlights || RS.post || RS.detail || (s > 0 && s < 1)); }   // any render extra this frame (else: the old clear + draw)
   function gpuPost(f) { const r = R, buf = r.wbuf; r.wbuf = null; r.inflight = f; r.wk.w.postMessage({ gen: r.gen, F: f.F, buf }, [buf.buffer]); }
   function workerDone(d) {                                       // the order for the frame in flight: upload, draw, report the frame; then the newest waiting frame goes
     const r = R, f = r.inflight; r.inflight = null;
     if (destroyed) return;
-    if (f && d.gen === r.gen) { gl.bindBuffer(gl.ARRAY_BUFFER, r.ob); gl.bufferSubData(gl.ARRAY_BUFFER, 0, d.buf, 0, d.m); count = d.m; gpuDraw(f, d.m); frameDone(f.now, f.info); }
+    if (f && d.gen === r.gen) { upOrder(d.buf, d.m); count = d.m; gpuDraw(f, d.m); frameDone(f.now, f.info); }
     if (r.queued) { const q = r.queued; r.queued = null; if (q.gen === r.gen) gpuPost(q); }
   }
 
@@ -2359,7 +2445,7 @@ async function create(canvas, options = {}) {
       R.skipN = 0; R.order = true;
       if (!exact && R.wk) { if (R.inflight) R.queued = f; else gpuPost(f); took(); return; }   // drawn in workerDone
       const t0 = performance.now(); count = sortSplats(R.S, f.F, R.out); R.sortMs = performance.now() - t0; R.nMain++;
-      gl.bindBuffer(gl.ARRAY_BUFFER, R.ob); gl.bufferSubData(gl.ARRAY_BUFFER, 0, R.out, 0, count); took(); gpuDraw(f, count);
+      upOrder(R.out, count); took(); gpuDraw(f, count);
     } else {
       const xo = shc || RS.shDegree !== 2 || RS.sort === "radial" ? { shc, deg: shDeg(), radial: RS.sort === "radial" } : NO_XO;
       count = evaluate(tau, pos, V, xo); took();
@@ -2493,8 +2579,7 @@ async function create(canvas, options = {}) {
     // The sort data follow at most every `sortMs` (default 50) ms while t changes, and exactly at the last call.
     setMorph(t, o = {}) {
       const mo = R && R.morph; if (!mo) return null; t = clamp(+t || 0, 0, 1); if (t === mo.t) return t; mo.t = t; lastSig = null; dirty = true;
-      const apply = () => { mo.timer = 0; mo.at = performance.now(); const sd = morphSortData(mo.A, mo.B, mo.t, fixedLook);
-        const S = Object.assign({}, mo.base, sd); Object.assign(R.S, sd); if (R.wk) R.wk.w.postMessage({ init: S }); };
+      const apply = () => { mo.timer = 0; mo.at = performance.now(); R.S.morph.t = mo.t; if (R.wk) R.wk.w.postMessage({ morphT: mo.t }); };   // the sort blends A and B at this t itself
       const wait = Math.max(0, +(o.sortMs ?? 50)), since = performance.now() - mo.at;
       if (since >= wait) { if (mo.timer) { clearTimeout(mo.timer); mo.timer = 0; } apply(); } else if (!mo.timer) mo.timer = setTimeout(apply, wait - since);
       return t;
