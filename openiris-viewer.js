@@ -139,6 +139,10 @@ export const RENDER_DEFAULTS = {
   lookNorm: true,          // (default on since 2026-11-29) speech shapes' colour / opacity terms combined as a blend, not a sum (spikes/lf_lipcap): true = the speech controls, or a list of control
                            // names. Their colour / opacity weights are scaled by max(1, max |w|) / max(1, sum |w|): exact no-op with one shape active or weights summing <= 1;
                            // at ah 1 + wide 1 each term counts half (the summed terms tore the lips). Motion stays a sum.
+  motionNorm: 0.5,         // (default on (0.5) since 2026-11-30, spikes/lf_lipfin; spikes/lf_lips3) the mouth-opening shapes' MOTION also partly blended instead of summed: a strength 0..1
+                           // (true = 0.5), or { strength, controls: [names] }; 0 / null / false = off (the old summed motion)
+                           // (default controls ah, wide, oo, ee, mid). Their motion weights are scaled by 1 - strength x (1 - f), f = max(1, max |w|) / max(1, sum |w|) as lookNorm's:
+                           // exact no-op with one shape active or weights summing <= 1; at ah 1 + wide 1 and 0.5 each moves 0.75 (the summed motion over-opened and tore the lip rim)
   detail: true             // screen-space detail pass (spikes/lf_postfx2), ON by default: true / {} = DETAIL_DEFAULTS, or an object overriding them; null / false = off (the old look)
 };
 // The detail pass: the splats are drawn into a texture, then ONE pass resolves it to the canvas with FidelityFX CAS sharpening (MIT) and a fine mid-tone luma grain.
@@ -182,6 +186,14 @@ function readRender(base, add) {                                 // merge, then 
 }
 export function lookNormFactor(w, idx) {                          // render.lookNorm: the factor for the colour / opacity weights of the controls idx (pure, tested)
   let s = 0, m = 0; for (const k of idx) { const a = Math.abs(w[k] || 0); s += a; if (a > m) m = a; } return s > 1 && s > m ? Math.max(1, m) / s : 1;
+}
+export function motionNormFactor(w, idx, strength) {             // render.motionNorm: the factor for the motion weights of the controls idx (pure, tested); 1 = unchanged
+  const s = Math.min(1, Math.max(0, +strength || 0)); if (!s) return 1; const f = lookNormFactor(w, idx); return f === 1 ? 1 : 1 - s * (1 - f);
+}
+export function readMotionNorm(m) {                               // render.motionNorm -> null (off) or { strength, controls } (pure, tested)
+  if (m === true) m = 0.5; if (typeof m === "number") m = { strength: m }; if (!m || typeof m !== "object") return null;
+  const strength = Math.min(1, Math.max(0, +(m.strength ?? 0.5) || 0)); if (!strength) return null;
+  return { strength, controls: Array.isArray(m.controls) && m.controls.length ? m.controls.map(String) : ["ah", "wide", "oo", "ee", "mid"] };
 }
 function applyLookNorm(wc, wo, idx, f) { if (f !== 1) for (const k of idx) { if (k < wc.length) wc[k] *= f; if (k < wo.length) wo[k] *= f; } }
 export function readDetail(d) {                                   // render.detail -> null (off) or the full options (pure, tested): true / {} = DETAIL_DEFAULTS
@@ -1550,6 +1562,7 @@ async function create(canvas, options = {}) {
   let RS = readRender(RENDER_DEFAULTS, options.render);          // render options (RENDER_DEFAULTS; all off by default except detail)
   const QEXT = clamp(+RS.quadExtent || 4, 1, 4), FSX = fsFor(QEXT), hdrAA = !!(D.hdr.antialiased || (D.hdr.render && D.hdr.render.antialiased));
   const aaOn = () => (RS.aaCompensation === "auto" ? hdrAA : !!RS.aaCompensation), shDeg = () => clamp(Math.round(+RS.shDegree), 0, 2);
+  const motIdx = () => { const M = readMotionNorm(RS.motionNorm); if (!M || !named) return null; const ix = M.controls.map(n => controlNames.indexOf(n)).filter(i => i >= 0 && i < Km); return ix.length > 1 ? { ix, s: M.strength } : null; };
   const lookIdx = () => { const L = RS.lookNorm; if (!L || !named) return null; const ix = L === true ? [...Array(Ks).keys()] : Array.isArray(L) ? L.map(n => controlNames.indexOf(n)).filter(i => i >= 0 && i < Km) : []; return ix.length > 1 ? ix : null; };
   const restOf = j => (rig.rest && Number.isFinite(rig.rest[j]) ? rig.rest[j] : 0);   // a control appended by the finish (browUp, breath, ...) may have no rest entry: 0
 
@@ -1743,7 +1756,7 @@ async function create(canvas, options = {}) {
   let rigW = hasRig ? new Float32Array(Km) : null, phase = 0;
   function evaluate(tau, cam, V, xo = NO_XO) {                  // xo (render options): { shc: camera in the head frame for the SH clamp | null, deg: SH degree, radial }
     const { n, Km: Kmm, Kc, Ko, mean, dc, op, rest, mot, cc, oc } = D, cov = head ? head.covV : D.cov, hQ = head && head.Q, hW = head && head.hw, hP = head && head.piv; if (head) headCov();
-    if (hasRig) { bm.set(rigW); bc.set(rigW.subarray(0, Math.min(Km, Kc))); bo.set(rigW.subarray(0, Math.min(Km, Ko))); const li = lookIdx(); if (li) applyLookNorm(bc, bo, li, lookNormFactor(rigW, li)); }   // live rig: the same linear model, weights set at run time
+    if (hasRig) { bm.set(rigW); bc.set(rigW.subarray(0, Math.min(Km, Kc))); bo.set(rigW.subarray(0, Math.min(Km, Ko))); const li = lookIdx(); if (li) applyLookNorm(bc, bo, li, lookNormFactor(rigW, li)); const mi = motIdx(); if (mi) { const g = motionNormFactor(rigW, mi.ix, mi.s); if (g !== 1) for (const k of mi.ix) bm[k] *= g; } }   // live rig: the same linear model, weights set at run time
     else { for (let k = 0; k < Kmm; k++) bm[k] = Math.cos(Math.PI * (k + 1) * tau); for (let k = 0; k < Kc; k++) bc[k] = Math.cos(Math.PI * (k + 1) * tau); for (let k = 0; k < Ko; k++) bo[k] = Math.cos(Math.PI * (k + 1) * tau); }
     const r2x = V[2], r2y = V[6], r2z = V[10], t2 = V[14]; let m = 0, dmin = 1e9, dmax = -1e9;
     const shc = xo.shc, g1 = xo.deg >= 1, g2 = xo.deg >= 2, rad = !!xo.radial;
@@ -1922,7 +1935,7 @@ async function create(canvas, options = {}) {
   // single pixels by 20-40 levels (working-docs/spikes/render/LOG.md). renderOnce and pages without workers sort on the main thread.
   function frameParams(tau, V, pos) {                                 // the inputs of sortSplats for this frame (copies: the worker gets them)
     let wm, wc, wo;
-    if (hasRig) { wm = Float32Array.from(rigW); const cut = K => { if (K === Km) return wm; const a = new Float32Array(K); a.set(wm.subarray(0, Math.min(K, Km))); return a; }; wc = cut(D.Kc); wo = cut(D.Ko); const li = lookIdx(); if (li) { const f = lookNormFactor(rigW, li); if (f !== 1) { if (wc === wm) wc = Float32Array.from(wm); if (wo === wm) wo = Float32Array.from(wm); applyLookNorm(wc, wo, li, f); } } }
+    if (hasRig) { wm = Float32Array.from(rigW); const cut = K => { if (K === Km) return wm; const a = new Float32Array(K); a.set(wm.subarray(0, Math.min(K, Km))); return a; }; wc = cut(D.Kc); wo = cut(D.Ko); const li = lookIdx(); if (li) { const f = lookNormFactor(rigW, li); if (f !== 1) { if (wc === wm) wc = Float32Array.from(wm); if (wo === wm) wo = Float32Array.from(wm); applyLookNorm(wc, wo, li, f); } } const mi = motIdx(); if (mi) { const g = motionNormFactor(rigW, mi.ix, mi.s); if (g !== 1) { const m2 = Float32Array.from(wm); for (const k of mi.ix) m2[k] *= g; if (wc === wm) wc = Float32Array.from(wm); if (wo === wm) wo = Float32Array.from(wm); wm = m2; } } }
     else { const cb = K => { const w = new Float32Array(K); for (let k = 0; k < K; k++) w[k] = Math.cos(Math.PI * (k + 1) * tau); return w; }; wm = cb(Km); wc = cb(D.Kc); wo = cb(D.Ko); }
     const r2 = [V[2], V[6], V[10], V[14]]; let zf = [0, 0, 0], Q = null;
     if (head) { const hQ = head.Q, hP = head.piv; Q = hQ.slice();
@@ -2505,6 +2518,6 @@ async function create(canvas, options = {}) {
 function registerDriver(name, factory) { driverRegistry[name] = factory; }
 // a driver on its own, for tests and for pages that want the weights without a viewer: makeDriver(name, { controls, Ks, index(name), settings() })
 function makeDriver(name, env) { const f = driverRegistry[name]; if (!f) throw new Error("unknown driver " + name); return f(env); }
-export const OpenAvatarViewer = { create, RENDER_DEFAULTS, RENDER_PROFILES, DETAIL_DEFAULTS, readDetail, lookNormFactor, CATCHLIGHT_DEFAULTS, PORTRAIT_POST, catchlightPoint, GAZE_CAL, FREE_HEAD, ROLL_DEFAULT_DEG, nodCurve, wordsFromTimings, analysePcm, softLimit, registerDriver, makeDriver, makeRelease, makeBlinker, blinkSweepWeight, blinkSweepHeight, readBlinkSweep, SPEECH_RELEASE_S, SPEECH_RELEASE_MOUTH_S, followCurve, FORMAT_MAJOR, DEFAULT_PRESET, VISEME_WEIGHTS, lettersToVisemes, timingsToPhones, wordToPhones, phonesToTrack,
+export const OpenAvatarViewer = { create, RENDER_DEFAULTS, RENDER_PROFILES, DETAIL_DEFAULTS, readDetail, lookNormFactor, motionNormFactor, readMotionNorm, CATCHLIGHT_DEFAULTS, PORTRAIT_POST, catchlightPoint, GAZE_CAL, FREE_HEAD, ROLL_DEFAULT_DEG, nodCurve, wordsFromTimings, analysePcm, softLimit, registerDriver, makeDriver, makeRelease, makeBlinker, blinkSweepWeight, blinkSweepHeight, readBlinkSweep, SPEECH_RELEASE_S, SPEECH_RELEASE_MOUTH_S, followCurve, FORMAT_MAJOR, DEFAULT_PRESET, VISEME_WEIGHTS, lettersToVisemes, timingsToPhones, wordToPhones, phonesToTrack,
   setLexicon, loadLexicon, lexiconInfo };
 export default OpenAvatarViewer;

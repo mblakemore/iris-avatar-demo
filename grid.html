@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>OpenIris</title>
+<meta name="description" content="Iris and five fictional personas, 3D Gaussian-splat avatars rendered live in your browser, side by side, all speaking one line.">
+<style>
+  :root { color-scheme: dark; --bg: #14151a; --fg: #ececf2; --mut: #9a9cab; --dim: #6c6e7c; --line: rgba(236,236,242,.2); --acc: #8fb0ff; --card: #191a20; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .wrap { max-width: 1200px; margin: 0 auto; padding: calc(14px + env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 24px max(16px, env(safe-area-inset-left, 0px)); display: grid; gap: 14px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 16px; align-items: flex-start; }
+  h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: .01em; }
+  .lead { margin: 4px 0 0; font-size: 13.5px; color: var(--mut); max-width: 62ch; }
+  #info { color: var(--mut); font-size: 12px; line-height: 1.6; text-align: right; }
+  #info a { color: var(--mut); text-decoration: none; }
+  #info a:hover, #info a:focus-visible { color: var(--acc); text-decoration: underline; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button, select { font: inherit; color: var(--fg); background: transparent; border: 1px solid var(--line); border-radius: 999px; padding: 7px 14px; cursor: pointer; white-space: nowrap; }
+  select { appearance: none; -webkit-appearance: none; padding-right: 30px; background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239a9cab' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 12px center; max-width: 100%; }
+  select option { background: #1a1b22; color: var(--fg); }
+  button:hover, button:focus-visible, select:hover, select:focus-visible { border-color: var(--acc); outline: none; }
+  button.chip { font-size: 13px; padding: 5px 11px; }
+  button[aria-pressed="true"] { border-color: var(--acc); color: var(--acc); }
+  #play { background: var(--acc); border-color: var(--acc); color: #10131c; font-weight: 600; }
+  #grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  @media (min-width: 700px) { #grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (min-width: 1100px) { #grid { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; min-width: 0; }
+  .view { position: relative; aspect-ratio: 4 / 5; background: var(--bg); }
+  .view canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  .view canvas:active { cursor: grabbing; }
+  .view .msg { position: absolute; inset: 0; display: grid; place-items: center; color: var(--dim); font-size: 12.5px; text-align: center; padding: 0 12px; pointer-events: none; }
+  .meta { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; padding: 7px 10px 8px; }
+  .meta a { color: var(--fg); font-weight: 600; text-decoration: none; }
+  .meta a:hover, .meta a:focus-visible { color: var(--acc); }
+  .meta .sub { color: var(--mut); font-size: 12px; display: block; }
+  .meta small { color: var(--dim); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .who { min-width: 0; }
+  @media (max-width: 560px) { .lead { font-size: 12.5px; } button, select { padding: 6px 12px; } select { padding-right: 28px; } button.chip { padding: 4px 9px; font-size: 12.5px; } .meta { padding: 6px 8px 7px; } .meta small { display: none; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Iris and the personas</h1>
+      <p class="lead">Iris and five fictional personas, each a 3D Gaussian-splat head rendered live in your browser. Drag any face to turn them all, scroll to zoom. Play drives every mouth from one line; you hear one voice (Iris's).</p>
+    </div>
+    <div id="info"><div id="stats"></div><a href="https://github.com/mblakemore" target="_blank" rel="noopener">github.com/mblakemore</a></div>
+  </header>
+  <div class="row">
+    <select id="who" aria-label="Persona"></select>
+    <button id="play">Play the line</button>
+    <button id="reset">Reset view</button>
+    <button class="chip" id="lively" aria-pressed="true" title="Head turns and tilts on stressed words, quick listening nods, a fine idle sway">Lively head</button>
+    <button class="chip" id="lips" aria-pressed="true" title="Overlapping mouth shapes blend their colour and opacity instead of stacking, so the lip edge stays clean">Lip blend</button>
+  </div>
+  <div id="grid"></div>
+</div>
+<script type="module">
+import { OpenAvatarViewer as OpenIrisViewer } from "./openiris-viewer.js";   // the OpenAvatar viewer, under the OpenIris name
+import { createBehaviour } from "./openiris-behaviour.js";
+import { PERSONAS, GRID, fillPicker } from "./personas.js";
+const $ = id => document.getElementById(id);
+fillPicker($("who"), GRID);
+$("who").onchange = () => { const id = $("who").value; if (id !== GRID) location.href = "./" + (id === "iris" ? "" : "#" + id); };
+addEventListener("pageshow", e => { if (e.persisted) $("who").value = GRID; });
+
+// one line for every card: the first sample and its character timings (the same lip-sync driver as the main page), heard from Iris's card only
+const LINE = { audio: "sample.mp3", json: "sample.json" };
+const REST_MOOD = { valence: 0.25, arousal: 0.45, engagement: 0.7 };
+let lively = true, lips = true, leader = -1;
+const HOME_ZOOM = 1.1;                                  // the cards' home framing: a little farther back than the viewer's default (zoom > 1 = farther)
+const behave = c => {                                     // lively is read when the behaviour is made, so the toggle makes a fresh one
+  if (c.b) c.b.destroy();
+  c.b = createBehaviour(c.v, { persona: { seed: c.i + 1 }, config: { lively: { enabled: lively } } });
+  c.b.setMood(REST_MOOD); c.b.setDirector(true);
+};
+const cards = PERSONAS.map((p, i) => {
+  const el = document.createElement("div"); el.className = "card";
+  el.innerHTML = `<div class="view"><canvas></canvas><div class="msg">Waiting…</div></div>
+    <div class="meta"><div class="who"><a></a><span class="sub"></span></div><small></small></div>`;
+  const link = el.querySelector("a"); link.textContent = p.name; link.href = "./" + (p.id === "iris" ? "" : "#" + p.id);
+  link.title = p.id === "iris" ? "Iris on the main page" : "Morph Iris into " + p.name;
+  el.querySelector(".sub").textContent = p.sub;
+  $("grid").append(el);
+  const c = { p, i, el, canvas: el.querySelector("canvas"), msg: el.querySelector(".msg"), stat: el.querySelector("small"), v: null, b: null, aud: null };
+  const mark = () => { leader = i; for (const o of cards) if (o.b) o.b.pauseDirector(4); };
+  c.canvas.addEventListener("pointerdown", mark); c.canvas.addEventListener("wheel", mark, { passive: true });
+  return c;
+});
+
+let line = null;
+const loadLine = async () => {
+  const L = { timings: null, pcm: null, rate: 16000 };
+  try { L.timings = (await (await fetch(LINE.json)).json()).timings || null; } catch { /* loudness then */ }
+  try {
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const ab = await new OAC(1, 1, 16000).decodeAudioData(await (await fetch(LINE.audio)).arrayBuffer());
+    L.pcm = new Float32Array(ab.length); for (let ch = 0; ch < ab.numberOfChannels; ch++) { const d = ab.getChannelData(ch); for (let k = 0; k < L.pcm.length; k++) L.pcm[k] += d[k] / ab.numberOfChannels; }
+    L.rate = ab.sampleRate;
+  } catch { L.pcm = null; }
+  return L;
+};
+
+let fpsAt = 0;
+const showFps = () => {                                   // the slowest card's frame rate, once a second
+  const now = performance.now(); if (now - fpsAt < 1000) return; fpsAt = now;
+  const live = cards.filter(c => c.v); if (!live.length) return;
+  const f = Math.min(...live.map(c => c.v.stats.fps)), n = live.reduce((s, c) => s + c.v.stats.n, 0);
+  $("stats").textContent = `${live.length} of ${cards.length} · ${n.toLocaleString()} Gaussians · ${f.toFixed(0)} fps`;
+};
+
+async function load() {
+  await OpenIrisViewer.loadLexicon();
+  const lineP = loadLine();
+  for (const c of cards) {                                // one at a time, small (phone-size) builds: six models at once would spike memory on a phone
+    try {
+      const v = await OpenIrisViewer.create(c.canvas, {
+        modelUrl: c.p.solo, pointer: true, background: "#14151a", limits: OpenIrisViewer.FREE_HEAD,
+        on: { progress: f => { c.msg.textContent = "Loading " + Math.round(f * 100) + "%"; },
+              frame: s => { c.stat.textContent = `${(s.n / 1000).toFixed(0)}k · ${s.fps.toFixed(0)} fps`; showFps();
+                if (leader === c.i) { const bp = v.basePose; for (const o of cards) if (o !== c && o.v) o.v.setPose({ yaw: bp.yaw, pitch: bp.pitch, zoom: bp.zoom }); } } }
+      });
+      v.setPose({ zoom: HOME_ZOOM });
+      c.v = v; c.msg.hidden = true;
+      c.aud = new Audio(); c.aud.preload = "auto"; c.aud.src = LINE.audio;   // one element per card: an element feeds one viewer
+      if (!line) line = await lineP;
+      if (line.timings) { v.attachAudio(c.aud, { driver: "timed" }); v.setDriver("timed", { timings: line.timings }); v.setTrack({ timings: line.timings }); }
+      else v.attachAudio(c.aud, { driver: "loudness" });
+      v.setOutputGain(c.p.id === "iris" ? 1 : 0);
+      v.setRender({ lookNorm: lips });
+      behave(c);
+      c.aud.addEventListener("ended", () => { if (c.b) c.b.setMood(REST_MOOD); if (c.p.id === "iris") label(false); });
+    } catch (e) { c.msg.textContent = "Could not load: " + e.message; }
+  }
+  window.__grid = { cards, loaded: true };
+}
+
+let pending = 0;
+const voice = () => cards.find(c => c.p.id === "iris" && c.aud) || cards.find(c => c.aud);
+const label = on => { $("play").textContent = on ? "Stop" : "Play the line"; };
+const stop = () => { clearTimeout(pending); pending = 0; for (const c of cards) if (c.aud) { c.aud.pause(); if (c.b) { c.b.yield(); c.b.setMood(REST_MOOD); } } label(false); };
+$("play").onclick = () => {
+  const lead = voice(); if (!lead || !line) return;
+  if (pending || !lead.aud.paused) { stop(); return; }
+  const live = cards.filter(c => c.v && c.aud);
+  for (const c of live) { c.aud.pause(); c.aud.currentTime = 0; c.b.think(); }   // the same short thinking beat as the main page, then they all speak
+  label(true);
+  pending = setTimeout(() => {
+    pending = 0;
+    for (const c of live) {
+      const a = c.aud;
+      c.b.speak({ pcm: line.pcm || undefined, sampleRate: line.rate, timings: line.timings || undefined, clock: () => a.currentTime, duration: Number.isFinite(a.duration) ? a.duration : undefined });
+      const pr = a.play(); if (pr && pr.catch) pr.catch(() => { c.b.yield(); if (c === lead) label(false); });
+    }
+  }, 700);
+};
+$("reset").onclick = () => { leader = -1; for (const c of cards) if (c.v) { if (c.b) c.b.pauseDirector(3); c.v.setPose({ yaw: 0, pitch: 0, zoom: HOME_ZOOM }, { easeS: 0.12 }); } };
+$("lively").onclick = () => { lively = !lively; $("lively").setAttribute("aria-pressed", String(lively)); for (const c of cards) if (c.v) behave(c); };
+$("lips").onclick = () => { lips = !lips; $("lips").setAttribute("aria-pressed", String(lips)); for (const c of cards) if (c.v) c.v.setRender({ lookNorm: lips }); };
+addEventListener("keydown", e => { if (e.code === "Space" && !(e.target && /^(INPUT|SELECT|BUTTON|A)$/.test(e.target.tagName))) { e.preventDefault(); $("play").click(); } });
+load();
+</script>
+</body>
+</html>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Iris — OpenAvatar demo</title>
+<title>OpenIris</title>
 <meta name="description" content="A talking 3D Gaussian-splat avatar generated from a single portrait, rendered live in your browser. She breathes, blinks, looks at you, speaks and shows trained facial expressions.">
 <style>
   :root { color-scheme: dark; --bg: #14151a; --fg: #ececf2; --mut: #9a9cab; --dim: #6c6e7c; --line: rgba(236,236,242,.2); --acc: #8fb0ff; --bar: rgba(26,27,34,.82); }
@@ -11,13 +11,14 @@
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
   canvas:active { cursor: grabbing; }
+  canvas.next { visibility: hidden; }
   header { position: fixed; left: 0; top: 0; max-width: min(340px, calc(100vw - 32px)); padding: calc(14px + env(safe-area-inset-top, 0px)) 0 0 max(16px, env(safe-area-inset-left, 0px)); pointer-events: none; }
   h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: .01em; }
   .lead { margin: 4px 0 0; font-size: 13.5px; }
   .tech { margin: 3px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--mut); }
   .hint { margin: 8px 0 0; font-size: 12.5px; color: var(--mut); }
   #state { display: inline-block; margin-top: 8px; padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--mut); font-size: 12px; }
-  #dock { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); display: grid; gap: 10px; justify-items: center; width: min(640px, calc(100vw - 32px)); }
+  #dock { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); display: grid; gap: 10px; justify-items: center; width: min(800px, calc(100vw - 32px)); }
   #cap { min-height: 2.9em; font-size: 17px; line-height: 1.45; text-align: center; text-wrap: balance; text-shadow: 0 1px 8px rgba(0,0,0,.8); pointer-events: none; transition: opacity .4s; }
   #cap span { color: var(--dim); transition: color .12s; }
   #cap span.said { color: var(--fg); }
@@ -26,54 +27,76 @@
   .row { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; align-items: center; }
   .lbl { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--dim); margin-right: 2px; }
   #bar { padding: 8px; background: var(--bar); border: 1px solid var(--line); border-radius: 999px; backdrop-filter: blur(8px); display: grid; gap: 8px; max-width: 100%; box-sizing: border-box; }
-  button { font: inherit; color: var(--fg); background: transparent; border: 1px solid var(--line); border-radius: 999px; padding: 8px 16px; cursor: pointer; white-space: nowrap; }
-  button:hover, button:focus-visible { border-color: var(--acc); outline: none; }
+  #bar:has(#mrow:not([hidden])) { border-radius: 22px; }
+  button, select { font: inherit; color: var(--fg); background: transparent; border: 1px solid var(--line); border-radius: 999px; padding: 8px 16px; cursor: pointer; white-space: nowrap; }
+  select { appearance: none; -webkit-appearance: none; padding-right: 30px; background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239a9cab' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 12px center; max-width: 100%; }
+  select option { background: #1a1b22; color: var(--fg); }
+  button:hover, button:focus-visible, select:hover, select:focus-visible { border-color: var(--acc); outline: none; }
+  select:disabled { opacity: .6; cursor: progress; }
   button.chip { font-size: 13px; padding: 5px 11px; }
   button[aria-pressed="true"] { border-color: var(--acc); color: var(--acc); }
   #play, #play2 { background: var(--acc); border-color: var(--acc); color: #10131c; font-weight: 600; }
+  #mrow { gap: 10px; font-size: 13px; color: var(--mut); flex-wrap: nowrap; padding: 0 8px; }
+  #t { width: min(260px, 46vw); accent-color: var(--acc); margin: 0; }
   #msg { position: fixed; inset: 0; display: grid; place-items: center; color: var(--mut); pointer-events: none; text-align: center; padding: 0 24px; }
-  #note { font-size: 12.5px; color: var(--mut); text-align: center; pointer-events: none; }
+  #note { font-size: 12.5px; color: var(--mut); text-align: center; pointer-events: none; text-shadow: 0 1px 6px rgba(0,0,0,.8); }
   #info { position: fixed; right: max(16px, env(safe-area-inset-right, 0px)); top: calc(16px + env(safe-area-inset-top, 0px)); color: var(--mut); font-size: 12px; line-height: 1.6; pointer-events: none; font-variant-numeric: tabular-nums; text-align: right; }
   #info a { color: var(--mut); text-decoration: none; pointer-events: auto; }
   #info a:hover, #info a:focus-visible { color: var(--acc); text-decoration: underline; }
-  @media (max-width: 560px) { header { max-width: calc(100vw - 200px); } #stats, .tech, .hint, #state { display: none !important; } #cap { font-size: 14px; min-height: 0; } #cap em { display: none; } .lbl { display: none; } button.chip { padding: 4px 9px; font-size: 12.5px; } #bar { gap: 6px; } button { padding: 7px 14px; } }
+  @media (max-width: 560px) { header { max-width: calc(100vw - 200px); } #stats, .tech, .hint, #state { display: none !important; } #cap { font-size: 14px; min-height: 0; } #cap em { display: none; } .lbl { display: none; } button.chip { padding: 4px 9px; font-size: 12.5px; } #bar { gap: 6px; border-radius: 22px; } button, select { padding: 7px 14px; } select { padding-right: 28px; } }
   @media (max-height: 620px) { .tech { display: none; } }
 </style>
 </head>
 <body>
 <canvas id="c" aria-label="Iris, a 3D avatar. Drag to turn her head."></canvas>
 <header>
-  <h1>Iris</h1>
-  <p class="lead">Generated from a single portrait.</p>
-  <p class="tech">A 3D Gaussian-splat head and shoulders (about 124,000 Gaussians) with a learned rig: mouth shapes, eyes, brows, breathing and seven trained facial expressions. Driven by the speech's timings and rendered in real time in your browser with WebGL 2. No video and no server.</p>
-  <p class="hint">Drag to turn her head · scroll or pinch to zoom</p>
+  <h1 id="name">Iris</h1>
+  <p class="lead" id="lead">Generated from a single portrait.</p>
+  <p class="tech" id="tech">A 3D Gaussian-splat head and shoulders (about 124,000 Gaussians) with a learned rig: mouth shapes, eyes, brows, breathing and seven trained facial expressions. Driven by the speech's timings and rendered in real time in your browser with WebGL 2. No video and no server.</p>
+  <p class="hint" id="hint">Drag to turn her head · scroll or pinch to zoom</p>
   <span id="state" hidden></span>
 </header>
-<div id="info"><div id="stats"></div><div>Iris model v24b</div><a href="https://github.com/mblakemore" target="_blank" rel="noopener">github.com/mblakemore</a></div>
+<div id="info"><div id="stats"></div><div id="ver">Iris model v24c</div><a href="https://github.com/mblakemore" target="_blank" rel="noopener">github.com/mblakemore</a></div>
 <div id="msg">Loading…</div>
 <div id="dock" hidden>
   <div id="cap" aria-live="off" hidden></div>
   <div id="note" hidden></div>
   <div id="bar">
-    <div class="row"><button id="play">Hear her speak</button><button id="play2">Show me what you can do</button><button id="reset">Reset view</button></div>
+    <div class="row"><select id="who" aria-label="Persona"></select><button id="play">Hear her speak</button><button id="play2">Show me what you can do</button><button id="reset">Reset view</button></div>
+    <div class="row" id="mrow" hidden><span>Iris</span><input id="t" type="range" min="0" max="1" step="0.01" value="0" aria-label="Morph from Iris to the persona"><span id="tB">Theo</span></div>
   </div>
 </div>
 <audio id="aud" preload="auto"></audio>
 <script type="module">
-import { OpenAvatarViewer } from "./openavatar-viewer.js";
-import { createBehaviour, parseTags, anchorCues } from "./openavatar-behaviour.js";
+import { OpenAvatarViewer as OpenIrisViewer } from "./openiris-viewer.js";   // the OpenAvatar viewer, under the OpenIris name
+import { createBehaviour, parseTags, anchorCues } from "./openiris-behaviour.js";
+import { PERSONAS, GRID, byId, fillPicker } from "./personas.js";
 const $ = id => document.getElementById(id);
 const note = (t, ms = 6000) => { const n = $("note"); n.textContent = t; n.hidden = !t; clearTimeout(note.h); if (t && ms) note.h = setTimeout(() => { n.hidden = true; }, ms); };
 const fine = matchMedia("(pointer: fine)").matches;
+// the home framing: the camera a little farther back than the viewer's default (zoom > 1 = farther), so the whole head with space above the hair,
+// the shoulders and the upper chest are in view. Reset view, the tour and persona switches come back to it; scroll / pinch zoom from it.
+const HOME_ZOOM = matchMedia("(max-width: 560px)").matches ? 1.3 : 1.2;    // phones (portrait): a bit farther still, the head stays large
+
+// the persona in the address: index.html#theo morphs Iris into Theo; #grid (or the dropdown's last entry) opens the grid page
+const fromHash = () => { const h = decodeURIComponent(location.hash.slice(1)).toLowerCase(); return h === GRID ? GRID : (byId(h) || PERSONAS[0]).id; };
+if (fromHash() === GRID) location.replace("grid.html");
+fillPicker($("who"), fromHash());
+
+let v = null, b = null, gen = 0, who = null, mode = "iris", cpuOnly = false, anim = null;   // anim: a running morph transition; mode: "iris" (iris.bin), "morph" (a pair on the GPU), "solo" (a persona's own model, CPU fallback)
+const a = $("aud");
+const opts = (modelUrl, extra) => ({
+  modelUrl, pointer: false, background: "#14151a", limits: OpenIrisViewer.FREE_HEAD,
+  render: fine ? OpenIrisViewer.RENDER_PROFILES.desktop : {}, ...extra,
+  on: { progress: f => { $("msg").textContent = "Loading " + Math.round(f * 100) + "%"; if (v) note("Loading " + Math.round(f * 100) + "%", 0); },
+        frame: s => { $("stats").textContent = `${s.n.toLocaleString()} Gaussians · ${s.fps.toFixed(0)} fps`; } }
+});
 try {
-  const v = await OpenAvatarViewer.create($("c"), {
-    modelUrl: "iris.bin", pointer: false, background: "#14151a", limits: OpenAvatarViewer.FREE_HEAD,
-    render: fine ? OpenAvatarViewer.RENDER_PROFILES.desktop : {},
-    on: { progress: f => { $("msg").textContent = "Loading " + Math.round(f * 100) + "%"; },
-          frame: s => { $("stats").textContent = `${s.n.toLocaleString()} Gaussians · ${s.fps.toFixed(0)} fps`; } }
-  });
+  // the page's first model: Iris, or straight into a persona's morph when the address names one
+  const first = byId(fromHash());
+  v = await OpenIrisViewer.create($("c"), first.a ? opts(first.a, { morphUrl: first.b }) : opts("iris.bin"));
+  v.setPose({ zoom: HOME_ZOOM });
   $("msg").hidden = true; $("dock").hidden = false;
-  const a = $("aud");
 
   // two recorded lines, each with its character timings (lip sync) and the same text written with expression tags, as an LLM would write it
   // ([smile], [laugh], [concern], ...): the tags are stripped from the text and timed on its words
@@ -99,7 +122,7 @@ try {
         [33.3, () => cue("warm", 1, 2.6)],                                                        // "Thanks for watching!"
       ] },
   };
-  await OpenAvatarViewer.loadLexicon();
+  await OpenIrisViewer.loadLexicon();
   const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
   const loadClip = async k => {
     const C = CLIPS[k]; if (C.ready) return C.ready;
@@ -107,7 +130,7 @@ try {
       try { C.line = await (await fetch(C.json)).json(); } catch { C.line = null; }
       C.timings = C.line && C.line.timings;
       C.cues = []; if (C.timings) { const P = parseTags(C.tagged); if (P.text === C.line.text) C.cues = anchorCues(P.tags, C.timings); }
-      const words = C.timings ? OpenAvatarViewer.wordsFromTimings(C.timings) : [], shown = C.line ? C.line.text.split(/\s+/) : [];
+      const words = C.timings ? OpenIrisViewer.wordsFromTimings(C.timings) : [], shown = C.line ? C.line.text.split(/\s+/) : [];
       C.capWords = shown.length === words.length ? shown : words.map(w => w.text);
       C.rate = 16000;
       try {
@@ -125,17 +148,10 @@ try {
     a.src = C.audio;
     if (C.timings) { v.setDriver("timed", { timings: C.timings }); v.setTrack({ timings: C.timings }); }
   };
-  if (CLIPS.hello.timings) v.attachAudio(a, { driver: "timed" }); else v.attachAudio(a, { driver: "loudness" });
-  use(CLIPS.hello);
 
-  // life: breathing, blinks, gaze, thinking / speaking states, head motion from her voice's pitch, expression cues
-  const b = createBehaviour(v, { persona: { seed: 1 } });
-  let visits = 1; try { visits = (+localStorage.getItem("iris.visits") || 0) + 1; localStorage.setItem("iris.visits", String(visits)); } catch {}
-  b.remember({ visits });
   const REST_MOOD = { valence: 0.25, arousal: 0.45, engagement: 0.7 };
-  b.setMood(REST_MOOD);
+  let visits = 1; try { visits = (+localStorage.getItem("iris.visits") || 0) + 1; localStorage.setItem("iris.visits", String(visits)); } catch {}
   const NAMES = { idle: "idle", listening: "idle", thinking: "thinking", speaking: "speaking", yielding: "your turn" };
-  b.on("state", e => { const s = e && e.state; $("state").hidden = false; $("state").textContent = NAMES[s] || s; });
 
   // the tour's own moves: a head turn layer, gaze targets and expression cues fired on the clip's clock
   const cue = (name, strength, dur) => b.cue(name, dur ? { strength, dur } : { strength });
@@ -143,12 +159,12 @@ try {
   const turn = (yawDeg, pitchDeg) => { head.ty = yawDeg; head.tp = pitchDeg; };
   let gazeAt = null;                                       // returned by this layer, which runs after the behaviour's, so it wins while set
   const look = (x, y, pitchDeg = 0) => { gazeAt = x === null ? null : { x, y }; head.tp = x === null ? 0 : pitchDeg; };
-  v.addLayer(() => {
+  const layer = () => {
     const now = performance.now(), dt = Math.min(0.1, (now - headT) / 1000), k = 1 - Math.exp(-dt / 0.28); headT = now;
     if (playing && cur.tour && !a.paused) { while (cur.tourAt < cur.tour.length && a.currentTime >= cur.tour[cur.tourAt][0]) cur.tour[cur.tourAt++][1](); }
     head.y += (head.ty - head.y) * k; head.p += (head.tp - head.p) * k;
     return gazeAt ? { yawDeg: head.y, pitchDeg: head.p, gaze: gazeAt } : { yawDeg: head.y, pitchDeg: head.p };
-  });
+  };
   const tourReset = () => { head.ty = 0; head.tp = 0; gazeAt = null; };
 
   // captions: the line's words, highlighted as she says each one
@@ -157,11 +173,28 @@ try {
     let sn = 0; $("cap").innerHTML = cur.capWords.map((w, i) => { const h = `<span data-i="${i}" data-s="${sn}"${sn ? " hidden" : ""}>${w}</span>`; if (/[.!?]["')]?$/.test(w)) sn++; return h; }).join(" ");
     $("cap").hidden = !cur.capWords.length;
   };
-  v.on("word", e => {
+  const onWord = e => {
     const spans = [...$("cap").querySelectorAll("span")], at = spans.find(s => +s.dataset.i === e.index), sn = at ? at.dataset.s : null;
     for (const s of spans) { const i = +s.dataset.i; s.className = i < e.index ? "said" : i === e.index ? "now" : ""; if (sn !== null) s.hidden = s.dataset.s !== sn; }
-  });
+  };
   const capDone = () => { clearTimeout(capDone.h); capDone.h = setTimeout(() => { $("cap").hidden = true; }, 1800); };
+
+  // everything that belongs to one viewer: audio and lip-sync driver, the tour layer, captions, and her behaviour (life: breathing, blinks, gaze,
+  // thinking / speaking states, head motion from her voice's pitch, expression cues). Run for the first viewer and again after a persona switch.
+  const wire = () => {
+    if (CLIPS.hello.timings) v.attachAudio(a, { driver: "timed" }); else v.attachAudio(a, { driver: "loudness" });
+    const c = cur; cur = null; use(c || CLIPS.hello);
+    b = createBehaviour(v, { persona: { seed: 1 } });
+    b.remember({ visits });
+    b.setMood(REST_MOOD);
+    b.on("state", e => { const s = e && e.state; $("state").hidden = false; $("state").textContent = NAMES[s] || s; });
+    v.addLayer(layer);                                     // after the behaviour's own layer, so the tour's head turns and gaze win while set
+    v.on("word", onWord);
+    // idle life: the behaviour module's own idle director. Between lines she looks around the room and back at you, shifts her posture,
+    // smiles, lifts her brows, has a passing thought, swallows, sighs, with irregular timing and no back-to-back repeats.
+    // It only runs while she is idle, and pauses while you drag or zoom and while her head returns to centre.
+    b.setDirector(true);
+  };
 
   const BTN = { hello: ["play", "Hear her speak"], story: ["play2", "Show me what you can do"] };
   let pending = 0, playing = null;
@@ -189,31 +222,34 @@ try {
 
   // drag to turn her head (drag up = she looks up), wheel / pinch to zoom
   const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
-  const base = { yaw: 0, pitch: 0, zoom: 1 }; let lastTouch = 0;
+  const base = { yaw: 0, pitch: 0, zoom: HOME_ZOOM }; let lastTouch = 0;
   const pose = (p, user = true, opts) => { Object.assign(base, p); if (user) { lastTouch = performance.now(); b.pauseDirector(4); } v.setPose(p, opts); };
-  const c = $("c"), ptr = new Map(); let pinch = 0, down = null;
-  c.addEventListener("pointerdown", e => {
-    c.setPointerCapture(e.pointerId); ptr.set(e.pointerId, [e.clientX, e.clientY]);
-    if (ptr.size === 2) { const [p, q] = [...ptr.values()]; pinch = Math.hypot(p[0] - q[0], p[1] - q[1]); }
-    down = ptr.size === 1 ? { x: e.clientX, y: e.clientY, t: performance.now() } : null;
-  });
-  c.addEventListener("pointermove", e => {
-    if (!ptr.has(e.pointerId)) {                           // hovering: she glances at the pointer when it comes near her face
-      if (e.pointerType !== "mouse") return;
-      const r = c.getBoundingClientRect(), x = (e.clientX - (r.left + r.width / 2)) / r.width, y = (e.clientY - (r.top + r.height * 0.4)) / r.height;
-      if (Math.abs(x) < 0.6 && Math.abs(y) < 0.6 && Math.hypot(x, y) > 0.15) b.glanceAt(x * 30, -y * 24);
-      return;
-    }
-    const p = ptr.get(e.pointerId), dx = e.clientX - p[0], dy = e.clientY - p[1]; ptr.set(e.pointerId, [e.clientX, e.clientY]);
-    if (ptr.size === 1) pose({ yaw: base.yaw - dx * 0.006, pitch: clamp(base.pitch - dy * 0.004, -1, 1) });
-    else if (ptr.size === 2) { const [m, n] = [...ptr.values()], d = Math.hypot(m[0] - n[0], m[1] - n[1]); if (pinch) pose({ zoom: clamp(base.zoom * pinch / d, 0.25, 2.5) }); pinch = d; }
-  });
-  const up = e => {
-    if (down && ptr.size === 1 && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 6 && performance.now() - down.t < 400) toggle(playing || "hello");   // a click on her plays (or stops) the line
-    ptr.delete(e.pointerId); pinch = 0; down = null;
+  const ptr = new Map(); let pinch = 0, down = null;
+  const bindCanvas = c => {                                // a new canvas for each viewer: destroy() releases the old one's GL context
+    c.addEventListener("pointerdown", e => {
+      c.setPointerCapture(e.pointerId); ptr.set(e.pointerId, [e.clientX, e.clientY]);
+      if (ptr.size === 2) { const [p, q] = [...ptr.values()]; pinch = Math.hypot(p[0] - q[0], p[1] - q[1]); }
+      down = ptr.size === 1 ? { x: e.clientX, y: e.clientY, t: performance.now() } : null;
+    });
+    c.addEventListener("pointermove", e => {
+      if (!ptr.has(e.pointerId)) {                         // hovering: she glances at the pointer when it comes near her face
+        if (e.pointerType !== "mouse") return;
+        const r = c.getBoundingClientRect(), x = (e.clientX - (r.left + r.width / 2)) / r.width, y = (e.clientY - (r.top + r.height * 0.4)) / r.height;
+        if (Math.abs(x) < 0.6 && Math.abs(y) < 0.6 && Math.hypot(x, y) > 0.15) b.glanceAt(x * 30, -y * 24);
+        return;
+      }
+      const p = ptr.get(e.pointerId), dx = e.clientX - p[0], dy = e.clientY - p[1]; ptr.set(e.pointerId, [e.clientX, e.clientY]);
+      if (ptr.size === 1) pose({ yaw: base.yaw - dx * 0.006, pitch: clamp(base.pitch - dy * 0.004, -1, 1) });
+      else if (ptr.size === 2) { const [m, n] = [...ptr.values()], d = Math.hypot(m[0] - n[0], m[1] - n[1]); if (pinch) pose({ zoom: clamp(base.zoom * pinch / d, 0.25, 2.5) }); pinch = d; }
+    });
+    const up = e => {
+      if (down && ptr.size === 1 && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 6 && performance.now() - down.t < 400) toggle(playing || "hello");   // a click on her plays (or stops) the line
+      ptr.delete(e.pointerId); pinch = 0; down = null;
+    };
+    c.addEventListener("pointerup", up); c.addEventListener("pointercancel", e => { ptr.delete(e.pointerId); pinch = 0; down = null; });
+    c.addEventListener("wheel", e => { e.preventDefault(); pose({ zoom: clamp(base.zoom * Math.exp(e.deltaY * 0.001), 0.25, 2.5) }); }, { passive: false });
   };
-  c.addEventListener("pointerup", up); c.addEventListener("pointercancel", e => { ptr.delete(e.pointerId); pinch = 0; down = null; });
-  c.addEventListener("wheel", e => { e.preventDefault(); pose({ zoom: clamp(base.zoom * Math.exp(e.deltaY * 0.001), 0.25, 2.5) }); }, { passive: false });
+  bindCanvas($("c"));
 
   // her head drifts back to face you a few seconds after you let go (her own small movements carry on on top)
   const RETURN_AFTER = 4000, RETURN_TIME = 1600;
@@ -226,20 +262,87 @@ try {
       pose({ yaw: from.yaw * k, pitch: from.pitch * k }, false);
       if (u >= 1 || lastTouch > t0 || ptr.size) from = null;
     } else if (off > 1e-4 && now - lastTouch > RETURN_AFTER && !ptr.size) { from = { yaw: base.yaw, pitch: base.pitch }; t0 = now; }
+    morphTick(now);
     requestAnimationFrame(tick);
   })();
-  $("reset").onclick = () => { from = null; pose({ yaw: 0, pitch: 0, zoom: 1 }, true, { easeS: 0.12 }); };   // eased, about half a second
+  $("reset").onclick = () => { from = null; pose({ yaw: 0, pitch: 0, zoom: HOME_ZOOM }, true, { easeS: 0.12 }); };   // eased, about half a second
 
-  // idle life: the behaviour module's own idle director. Between lines she looks around the room and back at you, shifts her posture,
-  // smiles, lifts her brows, has a passing thought, swallows, sighs, with irregular timing and no back-to-back repeats.
-  // It only runs while she is idle, and pauses while you drag or zoom and while her head returns to centre.
-  b.setDirector(true);
+  // ---- personas. Each persona has a morph pair with Iris: two models with the same rows, blended row by row on the GPU (t = 0 Iris, 1 the persona).
+  // Picking one loads its pair behind the current view, swaps it in at t = 0 and eases to t = 1; the slider moves between them. Speech, the tour
+  // and her idle life carry on (the voice and lines are Iris's). With only the CPU renderer there is no morph: the persona's own model is shown.
+  const ease = x => x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
+  const setT = t => { if (mode !== "morph" || !v) return; v.setMorph(t); $("t").value = t; };
+  const morphTo = (to, dur) => new Promise(res => { if (anim) anim.res(); if (mode !== "morph" || !v) { anim = null; return res(); } anim = { from: v.morph, to, dur, t0: performance.now(), res }; });
+  function morphTick(now) {
+    if (!anim) return;
+    const k = Math.min(1, (now - anim.t0) / 1000 / anim.dur); setT(anim.from + (anim.to - anim.from) * ease(k));
+    if (k >= 1) { const r = anim.res; anim = null; r(); }
+  }
+  $("t").oninput = () => { if (anim) { const r = anim.res; anim = null; r(); } setT(+$("t").value); };
+
+  const describe = (p, m) => {
+    const iris = p.id === "iris", pron = p.pron;
+    document.title = "OpenIris";
+    $("name").textContent = iris ? "Iris" : m === "morph" ? "Iris → " + p.name : p.name;
+    $("lead").textContent = iris ? "Generated from a single portrait." : `${p.name} is a fictional persona (${p.sub})${m === "morph" ? ", morphed live from Iris." : "."}`;
+    $("tech").textContent = iris ? "A 3D Gaussian-splat head and shoulders (about 124,000 Gaussians) with a learned rig: mouth shapes, eyes, brows, breathing and seven trained facial expressions. Driven by the speech's timings and rendered in real time in your browser with WebGL 2. No video and no server."
+      : m === "morph" ? `Iris and ${p.name} were trained from the same template, so each Gaussian of one has a partner in the other; the GPU blends them row by row as you move the slider. Both ends are lighter phone-size builds (the Iris end is an earlier one). The voice and lines are Iris's.`
+      : `${p.name}'s own model (the phone-size build). The voice and lines are Iris's.`;
+    $("hint").textContent = `Drag to turn ${pron === "it" ? "its" : pron === "him" ? "his" : "her"} head · scroll or pinch to zoom`;
+    $("c").setAttribute("aria-label", (iris ? "Iris" : p.name) + ", a 3D avatar. Drag to turn the head.");
+    $("ver").textContent = iris ? "Iris model v24c" : m === "morph" ? `Morph pair: Iris ↔ ${p.name}` : `${p.name}, standalone`;
+    BTN.hello[1] = `Hear ${pron} speak`; label();
+    $("tB").textContent = p.name; $("mrow").hidden = m !== "morph";
+  };
+
+  async function switchTo(id) {
+    const p = byId(id); if (!p || p.id === who) return;
+    const my = ++gen; who = p.id; $("who").value = p.id;
+    if (playing || !a.paused) stop();
+    clearTimeout(capDone.h); $("cap").hidden = true;
+    if (mode === "morph" && v && v.morph > 0) await morphTo(0, 0.9);                    // back to Iris first, so every switch passes through her
+    if (my !== gen) return;
+    const want = p.id === "iris" ? "iris" : cpuOnly ? "solo" : "morph";
+    note("Loading " + (p.id === "iris" ? "Iris" : p.name) + "…", 0);
+    const old = $("c"), c = document.createElement("canvas"); c.className = "next"; old.after(c);   // the next viewer loads behind the current one
+    let nv = null, m = want;
+    try {
+      nv = await OpenIrisViewer.create(c, want === "iris" ? opts("iris.bin") : want === "morph" ? opts(p.a, { morphUrl: p.b }) : opts(p.solo));
+      if (want === "morph" && nv.morph === null) {                                       // the GPU renderer is not available: no morph, the persona's own model
+        nv.destroy(); cpuOnly = true; m = "solo";
+        if (my === gen) nv = await OpenIrisViewer.create(c, opts(p.solo));
+      }
+    } catch (e) { c.remove(); if (my === gen) { note("Could not load " + p.name + ": " + e.message, 8000); who = mode === "iris" ? "iris" : null; $("who").value = who || "iris"; } return; }
+    if (my !== gen) { nv.destroy(); c.remove(); return; }
+    if (b) b.destroy(); v.destroy(); old.remove(); c.removeAttribute("class"); c.id = "c";
+    v = nv; mode = m; bindCanvas(c); wire(); v.setPose({ ...base });
+    describe(p, m); note(m === "solo" && p.id !== "iris" ? "This browser is drawing with the CPU, which cannot morph: showing " + p.name + "'s own model." : "", m === "solo" ? 8000 : 0);
+    if (m === "morph") { setT(0); await morphTo(1, 2.4); }
+  }
+
+  // the first viewer
+  wire();
+  who = fromHash(); mode = first.a ? (v.morph === null ? "solo" : "morph") : "iris";
+  if (mode === "solo") { cpuOnly = true; who = null; switchTo(first.id); }                // a pair on the CPU renderer: show the persona's own model instead
+  else { describe(first, mode); if (mode === "morph") { setT(0); morphTo(1, 2.4); } }
+  if (v.stats.renderer === "cpu") cpuOnly = true;
+
+  $("who").onchange = () => {
+    const id = $("who").value;
+    if (id === GRID) { location.href = "grid.html"; return; }
+    history.replaceState(null, "", id === "iris" ? location.pathname + location.search : "#" + id);
+    switchTo(id);
+  };
+  addEventListener("hashchange", () => { const id = fromHash(); if (id === GRID) location.href = "grid.html"; else switchTo(id); });
+  addEventListener("pageshow", e => { if (e.persisted) $("who").value = who || "iris"; });   // back from the grid page
+
+  window.__demo = { get v() { return v; }, get mode() { return mode; }, get who() { return who; } };   // read-only, for automated checks
   let hiddenAt = 0;
   document.addEventListener("visibilitychange", () => { if (document.hidden) hiddenAt = performance.now(); else if (hiddenAt && performance.now() - hiddenAt > 5000) b.noticeUser(); });
   addEventListener("keydown", e => {
     if (e.target === document.body && e.code === "Space") { e.preventDefault(); toggle(playing || "hello"); }
   });
-} catch (e) { $("msg").textContent = "Could not start: " + e.message; }
+} catch (e) { $("msg").hidden = false; $("msg").textContent = "Could not start: " + e.message; }
 </script>
 </body>
 </html>
