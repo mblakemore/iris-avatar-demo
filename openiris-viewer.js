@@ -283,13 +283,19 @@ function decodeCompact(buf, hdr, hl, ver) {
 async function fetchModel(url, onProgress) {
   const resp = await fetch(url);
   if (!resp.ok) throw fail("http", `Could not load the model (${resp.status} ${resp.statusText}) from ${url}`);
-  const total = +resp.headers.get("content-length") || 0;
-  if (!resp.body || !resp.body.getReader) return new Uint8Array(await resp.arrayBuffer());
-  const rd = resp.body.getReader(); let parts = null, one = total > 0 ? new Uint8Array(total) : null, got = 0;
+  // a compressed response (GitHub Pages and most CDNs gzip .bin files) announces the compressed size, not the size we receive: then the length is only
+  // a hint, the buffer is not preallocated, and progress uses an estimate (about 2.5x for these models) that never reaches 100% before the end
+  const len = +resp.headers.get("content-length") || 0, enc = (resp.headers.get("content-encoding") || "").toLowerCase();
+  const coded = !!enc && enc !== "identity", total = coded ? 0 : len;
+  if (!resp.body || !resp.body.getReader) { const b = new Uint8Array(await resp.arrayBuffer()); if (onProgress) onProgress(1); return b; }
+  const rd = resp.body.getReader(); let parts = null, one = total > 0 ? new Uint8Array(total) : null, got = 0, est = coded ? len * 2.5 : total, shown = 0;
   if (!one) parts = [];
   for (;;) { const { done, value } = await rd.read(); if (done) break;
     if (one && got + value.length > one.length) { parts = [one.subarray(0, got)]; one = null; }   // more than announced: collect the parts after all
-    if (one) one.set(value, got); else parts.push(value); got += value.length; if (total && onProgress) onProgress(got / total); }
+    if (one) one.set(value, got); else parts.push(value); got += value.length;
+    if (est && got > est) est = got / 0.95;                         // more than expected (e.g. a cross-origin gzip that hides its encoding): stretch the estimate
+    if (est && onProgress) { const f = Math.max(shown, Math.min(0.99, got / est)); if (f > shown) { shown = f; onProgress(f); } } }   // 100% only at the end, never backwards
+  if (est && onProgress) onProgress(1);
   if (one) return got === one.length ? one : one.subarray(0, got);
   const buf = new Uint8Array(got); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; } return buf;
 }
