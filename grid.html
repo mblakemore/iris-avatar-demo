@@ -58,9 +58,9 @@
 </div>
 <script type="module">
 import { OpenAvatarViewer as OpenIrisViewer } from "./openiris-viewer.js";   // the OpenAvatar viewer, under the OpenIris name
-import { createBehaviour } from "./openiris-behaviour.js";
+import { createBehaviour, analyseClip } from "./openiris-behaviour.js";
 import { PERSONAS, GRID, fillPicker } from "./personas.js";
-import { REST_MOOD, lines, loadLine as fetchLine, createTour } from "./tour.js";
+import { REST_MOOD, lines, loadLine as fetchLine, createTour, BEHAVIOUR_CONFIG, personaFor } from "./tour.js";
 const $ = id => document.getElementById(id);
 fillPicker($("who"), GRID);
 $("who").onchange = () => { const id = $("who").value; if (id !== GRID) location.href = "./" + (id === "iris" ? "" : "#" + id); };
@@ -74,7 +74,7 @@ const loadLine = k => fetchLine(LINES[k]);
 let leader = -1;
 const HOME_ZOOM = 1.1;                                  // the cards' home framing: a little farther back than the viewer's default (zoom > 1 = farther)
 const behave = c => {
-  c.b = createBehaviour(c.v, { persona: { seed: c.i + 1 } });
+  c.b = createBehaviour(c.v, { persona: personaFor(c.i + 1), config: BEHAVIOUR_CONFIG });
   c.b.setMood(REST_MOOD);
   c.tour = createTour({ cue: (name, o) => c.b.cue(name, o), setMood: m => c.b.setMood(m), blink: () => c.v.blink({ kind: "long" }) });
   c.v.addLayer(() => c.tour.layer(c.touring && !c.aud.paused ? c.aud.currentTime : null));   // after the behaviour's layer, so the tour's turns and gaze win
@@ -108,6 +108,7 @@ const showFps = () => {                                   // the slowest card's 
 };
 
 async function load() {
+  window.__grid = { cards, loaded: false, get round() { return round; } };
   await OpenIrisViewer.loadLexicon();
   const first = loadLine("hello"); loadLine("story");
   for (const c of cards) {                                // one at a time, small (phone-size) builds: six models at once would spike memory on a phone
@@ -125,31 +126,45 @@ async function load() {
       v.attachAudio(c.aud, { driver: L.timings ? "timed" : "loudness" }); useLine(c, L);
       v.setOutputGain(c.p.id === "iris" ? 1 : 0);
       behave(c);
-      c.aud.addEventListener("ended", () => { settle(c); if (c.p.id === "iris") label(false); });
+      c.aud.addEventListener("ended", () => { settle(c); if (c === voice()) { round = null; label(false); } });
+      join(c);                                              // a line already playing: this card joins it where it is
     } catch (e) { c.msg.textContent = "Could not load: " + e.message; }
   }
-  window.__grid = { cards, loaded: true };
+  window.__grid.loaded = true;
 }
 
-let pending = 0;
-const voice = () => cards.find(c => c.p.id === "iris" && c.aud) || cards.find(c => c.aud);
+let pending = 0, round = null;                           // round: the line playing now ({ line }), from Play until it ends, stops or switches
+const voice = () => cards.find(c => c.p.id === "iris" && c.aud) || cards.find(c => c.aud);   // Iris's card: the one heard, and the clock the others follow
 const label = on => { $("play").textContent = on ? "Stop" : "Play the line"; };
 const settle = c => { c.touring = false; if (c.tour) c.tour.reset(); if (c.b) c.b.setMood(REST_MOOD); };   // tour moves off, head back to facing you, resting mood
-const stop = () => { clearTimeout(pending); pending = 0; for (const c of cards) if (c.aud) { c.aud.pause(); if (c.b) c.b.yield(); settle(c); } label(false); };
+const stop = () => { clearTimeout(pending); pending = 0; round = null; for (const c of cards) if (c.aud) { c.aud.pause(); if (c.b) c.b.yield(); settle(c); } label(false); };
+const prep = (c, line, at = 0) => { useLine(c, line); c.aud.pause(); c.aud.currentTime = at; c.tour.start(at); c.tour.reset(); c.touring = !!line.tour; if (line.mood) c.b.setMood(line.mood); c.round = round; };
+const speakFrom = (c, line, at) => {                      // speech, cues and the tour from clip time `at`
+  const a = c.aud, late = at > 0;
+  // a late card gets the line's analysis as a promise: the behaviour then plans from where the clip is and skips the beats, breaths and
+  // phrase ends already past (instead of firing them all at once); tag cues already past are left out
+  if (late && !line.ana && line.pcm) line.ana = analyseClip(line.pcm, line.rate, { timings: line.timings || undefined });
+  c.b.speak({ pcm: line.pcm || undefined, sampleRate: line.rate, timings: line.timings || undefined, clock: () => a.currentTime, duration: Number.isFinite(a.duration) ? a.duration : undefined,
+              cues: late ? line.cues.filter(q => q.t - 0.12 > at) : line.cues, ...(late && line.ana ? { analysis: Promise.resolve(line.ana) } : {}) });
+  const pr = a.play(); if (pr && pr.catch) pr.catch(() => { c.b.yield(); if (c === voice()) label(false); });
+};
+// a card that finishes loading while a line plays joins it at once, muted (only Iris's card is heard), at the clock of Iris's card
+function join(c) {
+  const lead = voice(); if (!round || pending || !lead || lead === c || lead.aud.paused || c.round === round) return;   // during the thinking beat: the start includes it
+  const line = round.line, at = lead.aud.currentTime;
+  prep(c, line, at); speakFrom(c, line, at);
+  c.aud.addEventListener("playing", () => { if (round && c.round === round && !lead.aud.paused) c.aud.currentTime = lead.aud.currentTime; }, { once: true });   // re-sync once it really plays
+}
 $("play").onclick = async () => {
   const lead = voice(); if (!lead) return;
   if (pending || !lead.aud.paused) { stop(); return; }
   const line = await loadLine($("clip").value);
-  const live = cards.filter(c => c.v && c.aud);
-  for (const c of live) { useLine(c, line); c.aud.pause(); c.aud.currentTime = 0; c.tour.start(); c.tour.reset(); c.touring = !!line.tour; if (line.mood) c.b.setMood(line.mood); c.b.think(); }   // the same short thinking beat as the main page, then they all speak
+  round = { line };
+  for (const c of cards.filter(c => c.v && c.b)) { prep(c, line); c.b.think(); }   // the same short thinking beat as the main page, then they all speak
   label(true);
   pending = setTimeout(() => {
     pending = 0;
-    for (const c of live) {
-      const a = c.aud;
-      c.b.speak({ pcm: line.pcm || undefined, sampleRate: line.rate, timings: line.timings || undefined, cues: line.cues, clock: () => a.currentTime, duration: Number.isFinite(a.duration) ? a.duration : undefined });
-      const pr = a.play(); if (pr && pr.catch) pr.catch(() => { c.b.yield(); if (c === lead) label(false); });
-    }
+    for (const c of cards.filter(c => c.v && c.b)) { if (c.round !== round) prep(c, line); speakFrom(c, line, 0); }   // incl. cards that loaded during the beat
   }, 700);
 };
 $("reset").onclick = () => { leader = -1; for (const c of cards) if (c.v) { if (c.b) c.b.pauseDirector(3); c.v.setPose({ yaw: 0, pitch: 0, zoom: HOME_ZOOM }, { easeS: 0.12 }); } };

@@ -1,5 +1,19 @@
-// The demo's two recorded lines and the guided tour, shared by the main page and the grid.
-import { parseTags, anchorCues } from "./openiris-behaviour.js";
+// The demo's two recorded lines, the guided tour and the head-motion settings, shared by the main page and the grid.
+import { parseTags, anchorCues, makePersona } from "./openiris-behaviour.js";
+
+// HEAD MOTION: nods, head turns and tilts about 35 % larger than the behaviour module's defaults (amounts only; timing and frequency unchanged).
+// Everything stays inside the viewer's head limits (FREE_HEAD: pitch +-3, roll -1..4 deg); the module clamps nods short of them.
+export const HEAD_GAIN = 1.35;
+export const BEHAVIOUR_CONFIG = {
+  prosody: { nodDeg: [1.35, 3.5],                 // accent nods while she speaks (default [1.0, 2.6])
+             pitchDegPerZ: 1.2, pitchUpMax: 2.15, pitchDownMax: 1.35 },   // the head following her voice's pitch (default 0.9, 1.6, 1.0)
+  lively: { speechHead: { yawDeg: [1.1, 2.15], rollDeg: [0.8, 1.6],          // turn and tilt on stressed words (default [0.8, 1.6], [0.6, 1.2])
+                          phrasePitchDeg: 0.68, phraseRollDeg: 1.08 },       // the settle at a phrase end (default 0.5, 0.8)
+            pink: { octaves: [[0.8, 0.12], [1.7, 0.054]] } },               // fine idle sway (default amplitudes 0.09, 0.04)
+  micro: { shift: { yawDeg: 2.15, rollDeg: [-0.68, 2.0], pitchDeg: 0.8 } },  // idle posture shifts (default 1.6, [-0.5, 1.5], 0.6)
+};
+// a page's persona for createBehaviour: the same seeded persona as { seed } gives, with a deeper nod (the tour's nods; the module caps a nod at 3 deg)
+export const personaFor = seed => { const p = makePersona(seed, { seed }); return { ...p, nodDeg: p.nodDeg * HEAD_GAIN }; };
 
 export const REST_MOOD = { valence: 0.25, arousal: 0.45, engagement: 0.7 };
 export const STORY_MOOD = { valence: 0.35, arousal: 0.6, engagement: 0.85 };
@@ -45,8 +59,8 @@ export function createTour(ctl) {
   const turn = (yawDeg, pitchDeg) => { head.ty = yawDeg; head.tp = pitchDeg; };
   const look = (x, y, pitchDeg = 0) => { gazeAt = x === null ? null : { x, y }; head.tp = x === null ? 0 : pitchDeg; };
   const steps = [
-    [3.45, () => { turn(20, 0); look(14, 0); }], [5.0, () => look(null)], [5.65, () => turn(0, 0)],      // "turn my head to the side... and back to you"
-    [7.35, () => look(0, 14, 3)], [9.3, () => look(0, -12, -3)], [10.6, () => look(null)],                // "look up... and down"
+    [3.45, () => { turn(27, 0); look(14, 0); }], [5.0, () => look(null)], [5.65, () => turn(0, 0)],      // "turn my head to the side... and back to you"
+    [7.35, () => look(0, 14, 4)], [9.3, () => look(0, -12, -4)], [10.6, () => look(null)],                // "look up... and down"
     [11.85, () => { cue("surprise", 1, 1.9); cue("wide", 1, 1.9); }],                                     // "open my eyes wide! Like this!"
     [14.55, () => cue("brow", 1, 1.5)],                                                                    // "raise my eyebrows..."
     [15.85, () => cue("frown", 1, 1.9)],                                                                   // "or frown"
@@ -56,12 +70,12 @@ export function createTour(ctl) {
     [23.35, () => cue("smile", 1, 1.0)],                                                                   // "rather smile."
     [24.15, () => cue("laugh", 1, 2.4)],                                                                   // (laughs) "And I can laugh!"
     [26.8, () => cue("nod", 1)], [27.55, () => cue("nod", 0.7)],                                           // "nod... yes"
-    [28.95, () => cue("shake", 1)],                                                                        // "shake my head... no"
+    [28.95, () => cue("shake", 1.35)],                                                                        // "shake my head... no"
     [31.3, () => ctl.blink()], [31.9, () => cue("smile", 0.6, 1.2)],                                       // "blink, slowly"
     [33.3, () => cue("warm", 1, 2.6)],                                                                     // "Thanks for watching!"
   ];
   return {
-    start() { at = 0; },                                                     // from the clip's beginning
+    start(t0 = 0) { at = 0; while (at < steps.length && steps[at][0] <= t0) at++; },   // from clip time t0 (0 = the beginning); moves already past are skipped, not fired
     reset() { head.ty = 0; head.tp = 0; gazeAt = null; },                   // back to facing you (eased)
     // t: the clip's clock while the tour plays, else null (no moves fired; the head keeps easing to its targets)
     layer(t) {

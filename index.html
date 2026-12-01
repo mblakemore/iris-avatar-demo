@@ -66,7 +66,7 @@
 <script type="module">
 import { OpenAvatarViewer as OpenIrisViewer } from "./openiris-viewer.js";   // the OpenAvatar viewer, under the OpenIris name
 import { createBehaviour } from "./openiris-behaviour.js";
-import { REST_MOOD, lines, loadLine, createTour } from "./tour.js";
+import { REST_MOOD, lines, loadLine, createTour, BEHAVIOUR_CONFIG, personaFor } from "./tour.js";
 import { PERSONAS, GRID, byId, fillPicker } from "./personas.js";
 const $ = id => document.getElementById(id);
 const note = (t, ms = 6000) => { const n = $("note"); n.textContent = t; n.hidden = !t; clearTimeout(note.h); if (t && ms) note.h = setTimeout(() => { n.hidden = true; }, ms); };
@@ -134,7 +134,7 @@ try {
   const wire = () => {
     if (CLIPS.hello.timings) v.attachAudio(a, { driver: "timed" }); else v.attachAudio(a, { driver: "loudness" });
     const c = cur; cur = null; use(c || CLIPS.hello);
-    b = createBehaviour(v, { persona: { seed: 1 } });
+    b = createBehaviour(v, { persona: personaFor(1), config: BEHAVIOUR_CONFIG });
     b.remember({ visits });
     b.setMood(REST_MOOD);
     b.on("state", e => { const s = e && e.state; $("state").hidden = false; $("state").textContent = NAMES[s] || s; });
