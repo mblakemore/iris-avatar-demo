@@ -107,29 +107,48 @@ const useLine = (c, L) => {                               // a card's lip-sync t
 };
 
 let fpsAt = 0;
-const showFps = () => {                                   // the slowest card's frame rate, once a second
+const showFps = () => {                                   // the slowest on-screen card's frame rate, once a second (offscreen cards are paused)
   const now = performance.now(); if (now - fpsAt < 1000) return; fpsAt = now;
   const live = cards.filter(c => c.v); if (!live.length) return;
-  const f = Math.min(...live.map(c => c.v.stats.fps)), n = live.reduce((s, c) => s + c.v.stats.n, 0);
+  const drawn = live.filter(c => !c.off), f = drawn.length ? Math.min(...drawn.map(c => c.v.stats.fps)) : 0, n = live.reduce((s, c) => s + c.v.stats.n, 0);
   $("stats").textContent = `${live.length} of ${cards.length} · ${n.toLocaleString()} Gaussians · ${f.toFixed(0)} fps`;
 };
 
+// a card's model file, with its progress in the card. Cards are built one at a time (six models at once would spike memory on a phone), but the
+// next card's file downloads while this one is being built (lf_gridperf): at most two files in memory, and the link is never idle between cards
+const fetchModel = c => c.bin || (c.bin = (async () => {
+  const r = await fetch(c.p.small); if (!r.ok) throw new Error("HTTP " + r.status);
+  if (!r.body) return new Uint8Array(await r.arrayBuffer());
+  // a gzip response (GitHub Pages) announces the compressed length: then the card shows megabytes received, not a percentage
+  const n = r.headers.get("content-encoding") ? 0 : +r.headers.get("content-length") || 0, rd = r.body.getReader();
+  let one = n ? new Uint8Array(n) : null, parts = one ? null : [], got = 0, shown = 0;
+  for (;;) { const { done, value } = await rd.read(); if (done) break;
+    if (one && got + value.length > n) { parts = [one.subarray(0, got)]; one = null; }
+    if (one) one.set(value, got); else parts.push(value); got += value.length;
+    const t = performance.now(); if (t - shown > 100) { shown = t; c.msg.textContent = n ? "Loading " + Math.round(100 * got / n) + "%" : "Loading " + (got / 1048576).toFixed(0) + " MB"; } }
+  if (one) return got === n ? one : one.subarray(0, got);
+  const out = new Uint8Array(got); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out;
+})());
+// cards scrolled off screen stop drawing (a phone shows four of the six); they pick up where the line is when they come back
+const onScreen = new IntersectionObserver(es => { for (const e of es) { const c = cards.find(k => k.canvas === e.target); if (c && c.v) { c.off = !e.isIntersecting; if (c.off) c.v.pause(); else c.v.resume(); } } }, { rootMargin: "64px" });
+
 async function load() {
   window.__grid = { cards, loaded: false, get round() { return round; } };
-  await OpenIrisViewer.loadLexicon();
+  const lexicon = OpenIrisViewer.loadLexicon();         // needed once a card gets the line's timings, not to show it: loads alongside the first model
   const first = loadLine("hello"); loadLine("story");
-  for (const c of cards) {                                // one at a time, small (phone-size) builds: six models at once would spike memory on a phone
+  for (const c of cards) {
     try {
+      const model = await fetchModel(c), next = cards[c.i + 1]; if (next) fetchModel(next);
       const v = await OpenIrisViewer.create(c.canvas, {
-        modelUrl: c.p.small, pointer: true, background: "#14151a", limits: OpenIrisViewer.FREE_HEAD,
-        on: { progress: f => { c.msg.textContent = "Loading " + Math.round(f * 100) + "%"; },
-              frame: s => { c.stat.textContent = `${(s.n / 1000).toFixed(0)}k · ${s.fps.toFixed(0)} fps`; showFps();
+        model, pointer: true, background: "#14151a", limits: OpenIrisViewer.FREE_HEAD,
+        on: {
+              frame: s => { const tx = `${(s.n / 1000).toFixed(0)}k · ${s.fps.toFixed(0)} fps`; if (c.statTx !== tx) { c.statTx = tx; c.stat.textContent = tx; } showFps();   // the text changes once a second
                 if (leader === c.i) { const bp = v.basePose; for (const o of cards) if (o !== c && o.v) o.v.setPose({ yaw: bp.yaw, pitch: bp.pitch, zoom: bp.zoom }); } } }
       });
-      v.setPose({ zoom: HOME_ZOOM });
-      c.v = v; c.msg.hidden = true;
+      v.setPose({ zoom: HOME_ZOOM }); c.bin = null;
+      c.v = v; c.msg.hidden = true; onScreen.observe(c.canvas);
       c.aud = voiceEl;                                      // every card on the one voice: its viewer taps it, it plays once
-      const L = await first;
+      const L = await first; await lexicon;
       v.attachAudio(voiceEl, { driver: L.timings ? "timed" : "loudness" }); useLine(c, L); if (!round) useVoice(L);   // never switch a line that plays
       behave(c);
       c.aud.addEventListener("ended", () => { settle(c); if (c === voice()) { round = null; label(false); } });
