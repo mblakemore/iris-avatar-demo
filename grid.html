@@ -68,7 +68,10 @@ addEventListener("pageshow", e => { if (e.persisted) $("who").value = GRID; });
 
 // one line for every card, either of the main page's two samples, heard from Iris's card only. As on the main page: the character timings drive
 // the lips, the hello line's expression tags fire as cues, and the tour line runs the guided tour's moves (tour.js) on every card, each on
-// its own copy of the clip's clock. Lively head motion and blended lip shapes are the viewer's and behaviour's defaults, always on here.
+// the same clock. Lively head motion and blended lip shapes are the viewer's and behaviour's defaults, always on here.
+// ONE audio element (the heard voice) drives every card (lf_sync): each viewer attaches the same element, so every mouth, tour and behaviour
+// runs on the clock of the sound you hear. Until 2026-12-01 each card played its own muted copy: the copies started one clip analysis apart
+// (speak() analysed the clip synchronously before each play()), so card k's mouth ran k x 15-60 ms behind the voice, up to ~0.26 s on the tour line.
 const LINES = lines();
 const loadLine = k => fetchLine(LINES[k]);
 let leader = -1;
@@ -94,8 +97,12 @@ const cards = PERSONAS.map((p, i) => {
   return c;
 });
 
-const useLine = (c, L) => {                               // a card's audio element and lip-sync track on line L
-  if (c.line === L) return; c.line = L; c.aud.src = L.audio;
+const voiceEl = new Audio(); voiceEl.preload = "auto"; let voiceLine = null;   // the one element every card listens to
+const useVoice = L => { if (voiceLine !== L) { voiceLine = L; voiceEl.src = L.audio; } };
+// the line's prosody analysis, once for all cards (speak() would otherwise run the same analysis on the main thread once per card)
+const anaOf = L => L.ana || (L.pcm ? (L.ana = analyseClip(L.pcm, L.rate, { timings: L.timings || undefined })) : null);
+const useLine = (c, L) => {                               // a card's lip-sync track on line L (the voice's own line: useVoice)
+  if (c.line === L) return; c.line = L;
   if (L.timings) { c.v.setDriver("timed", { timings: L.timings }); c.v.setTrack({ timings: L.timings }); }
 };
 
@@ -121,10 +128,9 @@ async function load() {
       });
       v.setPose({ zoom: HOME_ZOOM });
       c.v = v; c.msg.hidden = true;
-      c.aud = new Audio(); c.aud.preload = "auto";          // one element per card: an element feeds one viewer
+      c.aud = voiceEl;                                      // every card on the one voice: its viewer taps it, it plays once
       const L = await first;
-      v.attachAudio(c.aud, { driver: L.timings ? "timed" : "loudness" }); useLine(c, L);
-      v.setOutputGain(c.p.id === "iris" ? 1 : 0);
+      v.attachAudio(voiceEl, { driver: L.timings ? "timed" : "loudness" }); useLine(c, L); if (!round) useVoice(L);   // never switch a line that plays
       behave(c);
       c.aud.addEventListener("ended", () => { settle(c); if (c === voice()) { round = null; label(false); } });
       join(c);                                              // a line already playing: this card joins it where it is
@@ -137,38 +143,37 @@ let pending = 0, round = null;                           // round: the line play
 const voice = () => cards.find(c => c.p.id === "iris" && c.aud) || cards.find(c => c.aud);   // Iris's card: the one heard, and the clock the others follow
 const label = on => { $("play").textContent = on ? "Stop" : "Play the line"; };
 const settle = c => { c.touring = false; if (c.tour) c.tour.reset(); if (c.b) c.b.setMood(REST_MOOD); };   // tour moves off, head back to facing you, resting mood
-const stop = () => { clearTimeout(pending); pending = 0; round = null; for (const c of cards) if (c.aud) { c.aud.pause(); if (c.b) c.b.yield(); settle(c); } label(false); };
-const prep = (c, line, at = 0) => { useLine(c, line); c.aud.pause(); c.aud.currentTime = at; c.tour.start(at); c.tour.reset(); c.touring = !!line.tour; if (line.mood) c.b.setMood(line.mood); c.round = round; };
-const speakFrom = (c, line, at) => {                      // speech, cues and the tour from clip time `at`
-  const a = c.aud, late = at > 0;
-  // a late card gets the line's analysis as a promise: the behaviour then plans from where the clip is and skips the beats, breaths and
-  // phrase ends already past (instead of firing them all at once); tag cues already past are left out
-  if (late && !line.ana && line.pcm) line.ana = analyseClip(line.pcm, line.rate, { timings: line.timings || undefined });
+const stop = () => { clearTimeout(pending); pending = 0; round = null; voiceEl.pause(); for (const c of cards) if (c.b) { c.b.yield(); settle(c); } label(false); };
+const prep = (c, line, at = 0) => { useLine(c, line); c.tour.start(at); c.tour.reset(); c.touring = !!line.tour; if (line.mood) c.b.setMood(line.mood); c.round = round; };
+const speakFrom = (c, line, at) => {                      // speech, cues and the tour from clip time `at` (the voice itself is started by the caller)
+  const a = voiceEl, late = at > 0, ana = anaOf(line);
+  // the line's analysis is shared; a late card gets it as a promise: the behaviour then plans from where the clip is and skips the beats, breaths
+  // and phrase ends already past (instead of firing them all at once); tag cues already past are left out
   c.b.speak({ pcm: line.pcm || undefined, sampleRate: line.rate, timings: line.timings || undefined, clock: () => a.currentTime, duration: Number.isFinite(a.duration) ? a.duration : undefined,
-              cues: late ? line.cues.filter(q => q.t - 0.12 > at) : line.cues, ...(late && line.ana ? { analysis: Promise.resolve(line.ana) } : {}) });
-  const pr = a.play(); if (pr && pr.catch) pr.catch(() => { c.b.yield(); if (c === voice()) label(false); });
+              cues: late ? line.cues.filter(q => q.t - 0.12 > at) : line.cues, ...(ana ? { analysis: late ? Promise.resolve(ana) : ana } : {}) });
 };
-// a card that finishes loading while a line plays joins it at once, muted (only Iris's card is heard), at the clock of Iris's card
+// a card that finishes loading while a line plays joins it at once, on the voice's clock (nothing to seek or re-sync: it is the same element)
 function join(c) {
-  const lead = voice(); if (!round || pending || !lead || lead === c || lead.aud.paused || c.round === round) return;   // during the thinking beat: the start includes it
-  const line = round.line, at = lead.aud.currentTime;
+  if (!round || pending || voiceEl.paused || c.round === round) return;   // during the thinking beat: the start includes it
+  const line = round.line, at = voiceEl.currentTime;
   prep(c, line, at); speakFrom(c, line, at);
-  c.aud.addEventListener("playing", () => { if (round && c.round === round && !lead.aud.paused) c.aud.currentTime = lead.aud.currentTime; }, { once: true });   // re-sync once it really plays
 }
 $("play").onclick = async () => {
-  const lead = voice(); if (!lead) return;
-  if (pending || !lead.aud.paused) { stop(); return; }
+  if (!voice()) return;
+  if (pending || !voiceEl.paused) { stop(); return; }
   const line = await loadLine($("clip").value);
   round = { line };
+  voiceEl.pause(); useVoice(line); voiceEl.currentTime = 0;
   for (const c of cards.filter(c => c.v && c.b)) { prep(c, line); c.b.think(); }   // the same short thinking beat as the main page, then they all speak
   label(true);
   pending = setTimeout(() => {
-    pending = 0;
+    pending = 0; anaOf(line);
     for (const c of cards.filter(c => c.v && c.b)) { if (c.round !== round) prep(c, line); speakFrom(c, line, 0); }   // incl. cards that loaded during the beat
+    const pr = voiceEl.play(); if (pr && pr.catch) pr.catch(() => { for (const c of cards) if (c.b) c.b.yield(); round = null; label(false); });
   }, 700);
 };
 $("reset").onclick = () => { leader = -1; for (const c of cards) if (c.v) { if (c.b) c.b.pauseDirector(3); c.v.setPose({ yaw: 0, pitch: 0, zoom: HOME_ZOOM }, { easeS: 0.12 }); } };
-$("clip").onchange = () => { if (pending || cards.some(c => c.aud && !c.aud.paused)) stop(); };
+$("clip").onchange = () => { if (pending || !voiceEl.paused) stop(); };
 addEventListener("keydown", e => { if (e.code === "Space" && !(e.target && /^(INPUT|SELECT|BUTTON|A)$/.test(e.target.tagName))) { e.preventDefault(); $("play").click(); } });
 load();
 </script>
