@@ -60,7 +60,7 @@
 import { OpenAvatarViewer as OpenIrisViewer } from "./openiris-viewer.js";   // the OpenAvatar viewer, under the OpenIris name
 import { createBehaviour, analyseClip } from "./openiris-behaviour.js";
 import { PERSONAS, GRID, fillPicker } from "./personas.js";
-import { REST_MOOD, lines, loadLine as fetchLine, createTour, BEHAVIOUR_CONFIG, personaFor } from "./tour.js";
+import { REST_MOOD, lines, loadLine as fetchLine, createTour, BEHAVIOUR_CONFIG, personaFor, heardTime } from "./tour.js";
 const $ = id => document.getElementById(id);
 fillPicker($("who"), GRID);
 $("who").onchange = () => { const id = $("who").value; if (id !== GRID) location.href = "./" + (id === "iris" ? "" : "#" + id); };
@@ -80,7 +80,7 @@ const behave = c => {
   c.b = createBehaviour(c.v, { persona: personaFor(c.i + 1), config: BEHAVIOUR_CONFIG });
   c.b.setMood(REST_MOOD);
   c.tour = createTour({ cue: (name, o) => c.b.cue(name, o), setMood: m => c.b.setMood(m), blink: () => c.v.blink({ kind: "long" }) });
-  c.v.addLayer(() => c.tour.layer(c.touring && !c.aud.paused ? c.aud.currentTime : null));   // after the behaviour's layer, so the tour's turns and gaze win
+  c.v.addLayer(() => c.tour.layer(c.touring && !c.aud.paused ? heardTime(c.aud, c.v) : null));   // after the behaviour's layer, so the tour's turns and gaze win
   c.b.setDirector(true);
 };
 const cards = PERSONAS.map((p, i) => {
@@ -149,13 +149,13 @@ const speakFrom = (c, line, at) => {                      // speech, cues and th
   const a = voiceEl, late = at > 0, ana = anaOf(line);
   // the line's analysis is shared; a late card gets it as a promise: the behaviour then plans from where the clip is and skips the beats, breaths
   // and phrase ends already past (instead of firing them all at once); tag cues already past are left out
-  c.b.speak({ pcm: line.pcm || undefined, sampleRate: line.rate, timings: line.timings || undefined, clock: () => a.currentTime, duration: Number.isFinite(a.duration) ? a.duration : undefined,
+  c.b.speak({ pcm: line.pcm || undefined, sampleRate: line.rate, timings: line.timings || undefined, clock: () => heardTime(a, c.v), duration: Number.isFinite(a.duration) ? a.duration : undefined,
               cues: late ? line.cues.filter(q => q.t - 0.12 > at) : line.cues, ...(ana ? { analysis: late ? Promise.resolve(ana) : ana } : {}) });
 };
 // a card that finishes loading while a line plays joins it at once, on the voice's clock (nothing to seek or re-sync: it is the same element)
 function join(c) {
   if (!round || pending || voiceEl.paused || c.round === round) return;   // during the thinking beat: the start includes it
-  const line = round.line, at = voiceEl.currentTime;
+  const line = round.line, at = heardTime(voiceEl, c.v);
   prep(c, line, at); speakFrom(c, line, at);
 }
 $("play").onclick = async () => {

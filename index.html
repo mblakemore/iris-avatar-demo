@@ -66,7 +66,7 @@
 <script type="module">
 import { OpenAvatarViewer as OpenIrisViewer } from "./openiris-viewer.js";   // the OpenAvatar viewer, under the OpenIris name
 import { createBehaviour } from "./openiris-behaviour.js";
-import { REST_MOOD, lines, loadLine, createTour, BEHAVIOUR_CONFIG, personaFor } from "./tour.js";
+import { REST_MOOD, lines, loadLine, createTour, BEHAVIOUR_CONFIG, personaFor, heardTime } from "./tour.js";
 import { PERSONAS, GRID, byId, fillPicker } from "./personas.js";
 const $ = id => document.getElementById(id);
 const note = (t, ms = 6000) => { const n = $("note"); n.textContent = t; n.hidden = !t; clearTimeout(note.h); if (t && ms) note.h = setTimeout(() => { n.hidden = true; }, ms); };
@@ -112,9 +112,9 @@ try {
   let visits = 1; try { visits = (+localStorage.getItem("iris.visits") || 0) + 1; localStorage.setItem("iris.visits", String(visits)); } catch {}
   const NAMES = { idle: "idle", listening: "idle", thinking: "thinking", speaking: "speaking", yielding: "your turn" };
 
-  // the tour's own moves: a head turn layer, gaze targets and expression cues fired on the clip's clock
+  // the tour's own moves: a head turn layer, gaze targets and expression cues fired on the clip's clock as you hear it (heardTime)
   const tour = createTour({ cue: (name, o) => b.cue(name, o), setMood: m => b.setMood(m), blink: () => v.blink({ kind: "long" }) });
-  const layer = () => tour.layer(playing && cur.tour && !a.paused ? a.currentTime : null);
+  const layer = () => tour.layer(playing && cur.tour && !a.paused ? heardTime(a, v) : null);
   const tourReset = () => tour.reset();
 
   // captions: the line's words, highlighted as she says each one
@@ -159,7 +159,7 @@ try {
     b.think();                                             // a short "thinking" beat: a glance away and an in-breath before she answers
     pending = setTimeout(() => {
       pending = 0; a.currentTime = 0;
-      b.speak({ pcm: C.pcm || undefined, sampleRate: C.rate, timings: C.timings || undefined, cues: C.cues, clock: () => a.currentTime, duration: Number.isFinite(a.duration) ? a.duration : undefined });
+      b.speak({ pcm: C.pcm || undefined, sampleRate: C.rate, timings: C.timings || undefined, cues: C.cues, clock: () => heardTime(a, v), duration: Number.isFinite(a.duration) ? a.duration : undefined });
       const pr = a.play(); if (pr && pr.catch) pr.catch(() => { b.yield(); playing = null; label(); note("Your browser blocked the sound: press again."); });
       label();
     }, 700);

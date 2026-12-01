@@ -15,6 +15,11 @@ export const BEHAVIOUR_CONFIG = {
 // a page's persona for createBehaviour: the same seeded persona as { seed } gives, with a deeper nod (the tour's nods; the module caps a nod at 3 deg)
 export const personaFor = seed => { const p = makePersona(seed, { seed }); return { ...p, nodDeg: p.nodDeg * HEAD_GAIN }; };
 
+// the clip time you HEAR: the element's clock minus the viewer's audio latency (output latency + its lookahead delay, ~0.25 s), the same
+// correction the mouth makes. Head beats, expression cues and tour moves run on it, so they land on their words instead of ~0.25 s early.
+// Clamped at 0 at the start; once the clip has ended, its whole length has been heard.
+export const heardTime = (a, v) => a.ended && Number.isFinite(a.duration) ? a.duration : Math.max(0, a.currentTime - (v.audioLatency || 0));
+
 export const REST_MOOD = { valence: 0.25, arousal: 0.45, engagement: 0.7 };
 export const STORY_MOOD = { valence: 0.35, arousal: 0.6, engagement: 0.85 };
 
@@ -52,7 +57,7 @@ export function loadLine(C, wordsFromTimings) {
 
 // the tour for one viewer: its own head-turn and gaze layer, and the moves fired on the clip's clock (seconds into sample2).
 // ctl: { cue(name, opts), setMood(mood), blink() } on that viewer's behaviour and viewer. Add tour.layer to the viewer AFTER the behaviour's own
-// layer (createBehaviour), so the tour's head turns and gaze win while set: v.addLayer(() => tour.layer(clockWhilePlayingTheTour or null)).
+// layer (createBehaviour), so the tour's head turns and gaze win while set: v.addLayer(() => tour.layer(heardTimeWhilePlayingTheTour or null)).
 export function createTour(ctl) {
   const cue = (name, strength, dur) => ctl.cue(name, dur ? { strength, dur } : { strength });
   const head = { y: 0, p: 0, ty: 0, tp: 0 }; let headT = performance.now(), gazeAt = null, at = 0;
