@@ -6,7 +6,7 @@ export const PERSONAS = [
   { id: "theo",  name: "Theo",      sub: "man, 50s",                pron: "him", full: P + "persona_theo_hq.bin",  small: P + "persona_theo_hq_small.bin" },
   { id: "meera", name: "Meera",     sub: "woman, 60s",              pron: "her", full: P + "persona_meera_hq.bin", small: P + "persona_meera_hq_small.bin" },
   { id: "nova",  name: "Nova",      sub: "android",                 pron: "it",  full: P + "persona_nova.bin",     small: P + "persona_nova_small.bin" },
-  { id: "jun",   name: "Jun",       sub: "man, 30s",                pron: "him", full: P + "persona_jun_hq.bin",   small: P + "persona_jun_hq_small.bin" },
+  { id: "jun",   name: "Jun",       sub: "man, 30s",                pron: "him", full: P + "persona_jun_m.bin",   small: P + "persona_jun_m_small.bin" },
 ];
 export const GRID = "grid";
 export const byId = id => PERSONAS.find(p => p.id === id) || null;
