@@ -60,28 +60,32 @@
 import { OpenAvatarViewer as OpenIrisViewer } from "./openiris-viewer.js";   // the OpenAvatar viewer, under the OpenIris name
 import { createBehaviour } from "./openiris-behaviour.js";
 import { PERSONAS, GRID, fillPicker } from "./personas.js";
+import { REST_MOOD, lines, loadLine as fetchLine, createTour } from "./tour.js";
 const $ = id => document.getElementById(id);
 fillPicker($("who"), GRID);
 $("who").onchange = () => { const id = $("who").value; if (id !== GRID) location.href = "./" + (id === "iris" ? "" : "#" + id); };
 addEventListener("pageshow", e => { if (e.persisted) $("who").value = GRID; });
 
-// one line for every card, either of the main page's two samples with its character timings (the same lip-sync driver), heard from Iris's card only.
-// Lively head motion and blended lip shapes are the viewer's and behaviour's defaults, always on here.
-const LINES = { hello: { audio: "sample.mp3", json: "sample.json" },
-                story: { audio: "sample2.mp3", json: "sample2.json", mood: { valence: 0.35, arousal: 0.6, engagement: 0.85 } } };
-const REST_MOOD = { valence: 0.25, arousal: 0.45, engagement: 0.7 };
+// one line for every card, either of the main page's two samples, heard from Iris's card only. As on the main page: the character timings drive
+// the lips, the hello line's expression tags fire as cues, and the tour line runs the guided tour's moves (tour.js) on every card, each on
+// its own copy of the clip's clock. Lively head motion and blended lip shapes are the viewer's and behaviour's defaults, always on here.
+const LINES = lines();
+const loadLine = k => fetchLine(LINES[k]);
 let leader = -1;
 const HOME_ZOOM = 1.1;                                  // the cards' home framing: a little farther back than the viewer's default (zoom > 1 = farther)
 const behave = c => {
   c.b = createBehaviour(c.v, { persona: { seed: c.i + 1 } });
-  c.b.setMood(REST_MOOD); c.b.setDirector(true);
+  c.b.setMood(REST_MOOD);
+  c.tour = createTour({ cue: (name, o) => c.b.cue(name, o), setMood: m => c.b.setMood(m), blink: () => c.v.blink({ kind: "long" }) });
+  c.v.addLayer(() => c.tour.layer(c.touring && !c.aud.paused ? c.aud.currentTime : null));   // after the behaviour's layer, so the tour's turns and gaze win
+  c.b.setDirector(true);
 };
 const cards = PERSONAS.map((p, i) => {
   const el = document.createElement("div"); el.className = "card";
   el.innerHTML = `<div class="view"><canvas></canvas><div class="msg">Waiting…</div></div>
     <div class="meta"><div class="who"><a></a><span class="sub"></span></div><small></small></div>`;
   const link = el.querySelector("a"); link.textContent = p.name; link.href = "./" + (p.id === "iris" ? "" : "#" + p.id);
-  link.title = p.id === "iris" ? "Iris on the main page" : "Morph Iris into " + p.name;
+  link.title = p.name + " on the main page";
   el.querySelector(".sub").textContent = p.sub;
   $("grid").append(el);
   const c = { p, i, el, canvas: el.querySelector("canvas"), msg: el.querySelector(".msg"), stat: el.querySelector("small"), v: null, b: null, aud: null };
@@ -90,17 +94,6 @@ const cards = PERSONAS.map((p, i) => {
   return c;
 });
 
-const loadLine = k => LINES[k].ready || (LINES[k].ready = (async () => {
-  const L = LINES[k]; L.timings = null; L.pcm = null; L.rate = 16000;
-  try { L.timings = (await (await fetch(L.json)).json()).timings || null; } catch { /* loudness then */ }
-  try {
-    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    const ab = await new OAC(1, 1, 16000).decodeAudioData(await (await fetch(L.audio)).arrayBuffer());
-    L.pcm = new Float32Array(ab.length); for (let ch = 0; ch < ab.numberOfChannels; ch++) { const d = ab.getChannelData(ch); for (let k = 0; k < L.pcm.length; k++) L.pcm[k] += d[k] / ab.numberOfChannels; }
-    L.rate = ab.sampleRate;
-  } catch { L.pcm = null; }
-  return L;
-})());
 const useLine = (c, L) => {                               // a card's audio element and lip-sync track on line L
   if (c.line === L) return; c.line = L; c.aud.src = L.audio;
   if (L.timings) { c.v.setDriver("timed", { timings: L.timings }); c.v.setTrack({ timings: L.timings }); }
@@ -132,7 +125,7 @@ async function load() {
       v.attachAudio(c.aud, { driver: L.timings ? "timed" : "loudness" }); useLine(c, L);
       v.setOutputGain(c.p.id === "iris" ? 1 : 0);
       behave(c);
-      c.aud.addEventListener("ended", () => { if (c.b) c.b.setMood(REST_MOOD); if (c.p.id === "iris") label(false); });
+      c.aud.addEventListener("ended", () => { settle(c); if (c.p.id === "iris") label(false); });
     } catch (e) { c.msg.textContent = "Could not load: " + e.message; }
   }
   window.__grid = { cards, loaded: true };
@@ -141,19 +134,20 @@ async function load() {
 let pending = 0;
 const voice = () => cards.find(c => c.p.id === "iris" && c.aud) || cards.find(c => c.aud);
 const label = on => { $("play").textContent = on ? "Stop" : "Play the line"; };
-const stop = () => { clearTimeout(pending); pending = 0; for (const c of cards) if (c.aud) { c.aud.pause(); if (c.b) { c.b.yield(); c.b.setMood(REST_MOOD); } } label(false); };
+const settle = c => { c.touring = false; if (c.tour) c.tour.reset(); if (c.b) c.b.setMood(REST_MOOD); };   // tour moves off, head back to facing you, resting mood
+const stop = () => { clearTimeout(pending); pending = 0; for (const c of cards) if (c.aud) { c.aud.pause(); if (c.b) c.b.yield(); settle(c); } label(false); };
 $("play").onclick = async () => {
   const lead = voice(); if (!lead) return;
   if (pending || !lead.aud.paused) { stop(); return; }
   const line = await loadLine($("clip").value);
   const live = cards.filter(c => c.v && c.aud);
-  for (const c of live) { useLine(c, line); c.aud.pause(); c.aud.currentTime = 0; if (line.mood) c.b.setMood(line.mood); c.b.think(); }   // the same short thinking beat as the main page, then they all speak
+  for (const c of live) { useLine(c, line); c.aud.pause(); c.aud.currentTime = 0; c.tour.start(); c.tour.reset(); c.touring = !!line.tour; if (line.mood) c.b.setMood(line.mood); c.b.think(); }   // the same short thinking beat as the main page, then they all speak
   label(true);
   pending = setTimeout(() => {
     pending = 0;
     for (const c of live) {
       const a = c.aud;
-      c.b.speak({ pcm: line.pcm || undefined, sampleRate: line.rate, timings: line.timings || undefined, clock: () => a.currentTime, duration: Number.isFinite(a.duration) ? a.duration : undefined });
+      c.b.speak({ pcm: line.pcm || undefined, sampleRate: line.rate, timings: line.timings || undefined, cues: line.cues, clock: () => a.currentTime, duration: Number.isFinite(a.duration) ? a.duration : undefined });
       const pr = a.play(); if (pr && pr.catch) pr.catch(() => { c.b.yield(); if (c === lead) label(false); });
     }
   }, 700);
