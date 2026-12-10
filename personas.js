@@ -1,4 +1,4 @@
-// The demo's avatars: Iris and six fictional personas. Each has a full model (desktop) and a small one (phones, and the grid).
+// The demo's avatars: Iris and seven fictional personas. Each has a full model (desktop) and a small one (phones, and the grid).
 const P = "personas/";
 export const PERSONAS = [
   { id: "iris",  name: "Iris",      sub: "the live model",          pron: "her", full: "iris.bin",                    small: "iris_small.bin" },
@@ -8,6 +8,7 @@ export const PERSONAS = [
   { id: "nova",  name: "Nova",      sub: "android",                 pron: "it",  full: P + "persona_nova.bin",     small: P + "persona_nova_small.bin" },
   { id: "jun",   name: "Jun",       sub: "man, 30s",                pron: "him", full: P + "persona_jun_m.bin",   small: P + "persona_jun_m_small.bin" },
   { id: "sofia", name: "Sofia",     sub: "woman, late 20s",         pron: "her", full: P + "persona_sofia.bin",     small: P + "persona_sofia_small.bin" },
+  { id: "marcus", name: "Marcus",   sub: "man, early 30s",          pron: "him", full: P + "persona_marcus.bin",    small: P + "persona_marcus_small.bin" },
 ];
 export const GRID = "grid";
 export const byId = id => PERSONAS.find(p => p.id === id) || null;

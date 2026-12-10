@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>OpenIris</title>
-<meta name="description" content="Iris and five fictional personas, 3D Gaussian-splat avatars rendered live in your browser, side by side, all speaking the same line.">
+<meta name="description" content="Iris and seven fictional personas, 3D Gaussian-splat avatars rendered live in your browser, side by side, all speaking the same line.">
 <style>
   :root { color-scheme: dark; --bg: #14151a; --fg: #ececf2; --mut: #9a9cab; --dim: #6c6e7c; --line: rgba(236,236,242,.2); --acc: #8fb0ff; --card: #191a20; }
   [hidden] { display: none !important; }
@@ -44,7 +44,7 @@
   <header>
     <div>
       <h1>Iris and the personas</h1>
-      <p class="lead">Iris and five fictional personas, each a 3D Gaussian-splat head rendered live in your browser. Drag any face to turn them all, scroll to zoom. Play drives every mouth from the chosen line; you hear one voice (Iris's).</p>
+      <p class="lead">Iris and seven fictional personas, each a 3D Gaussian-splat head rendered live in your browser. Drag any face to turn them all, scroll to zoom. Play drives every mouth from the chosen line; you hear one voice (Iris's).</p>
     </div>
     <div id="info"><div id="stats"></div><a href="https://github.com/mblakemore" target="_blank" rel="noopener">github.com/mblakemore</a></div>
   </header>
@@ -114,7 +114,7 @@ const showFps = () => {                                   // the slowest on-scre
   $("stats").textContent = `${live.length} of ${cards.length} · ${n.toLocaleString()} Gaussians · ${f.toFixed(0)} fps`;
 };
 
-// a card's model file, with its progress in the card. Cards are built one at a time (six models at once would spike memory on a phone), but the
+// a card's model file, with its progress in the card. Cards are built one at a time (eight models at once would spike memory on a phone), but the
 // next card's file downloads while this one is being built (lf_gridperf): at most two files in memory, and the link is never idle between cards
 const fetchModel = c => c.bin || (c.bin = (async () => {
   const r = await fetch(c.p.small); if (!r.ok) throw new Error("HTTP " + r.status);
@@ -129,7 +129,7 @@ const fetchModel = c => c.bin || (c.bin = (async () => {
   if (one) return got === n ? one : one.subarray(0, got);
   const out = new Uint8Array(got); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out;
 })());
-// cards scrolled off screen stop drawing (a phone shows four of the six); they pick up where the line is when they come back
+// cards scrolled off screen stop drawing (a phone shows four of the eight); they pick up where the line is when they come back
 const onScreen = new IntersectionObserver(es => { for (const e of es) { const c = cards.find(k => k.canvas === e.target); if (c && c.v) { c.off = !e.isIntersecting; if (c.off) c.v.pause(); else c.v.resume(); } } }, { rootMargin: "64px" });
 
 async function load() {
