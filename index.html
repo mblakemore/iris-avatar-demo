@@ -226,7 +226,7 @@ try {
       : "A 3D Gaussian-splat head and shoulders with a learned rig: mouth shapes, eyes, brows, breathing and trained facial expressions, rendered in real time in your browser with WebGL 2. " + (p.voice ? "The lines are Iris's, in a stock ElevenLabs voice." : "The voice and lines are Iris's.");
     $("hint").textContent = `Drag to turn ${pron === "it" ? "its" : pron === "him" ? "his" : "her"} head · scroll or pinch to zoom`;
     $("c").setAttribute("aria-label", p.name + ", a 3D avatar. Drag to turn the head.");
-    $("ver").textContent = iris ? "Iris model v25" : p.name + " model";
+    $("ver").textContent = iris ? "Iris model v25" : p.name + " model" + (p.ver ? " " + p.ver : "");
     BTN.hello[1] = `Hear ${pron} speak`; label();
   };
 

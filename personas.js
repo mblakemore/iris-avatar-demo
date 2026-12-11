@@ -1,4 +1,5 @@
 // The demo's avatars: Iris and seven fictional personas. Each has a full model (desktop) and a small one (phones, and the grid).
+// ver: the model's version, shown next to its name (main page) and under it (grid).
 // voice: the persona speaks its own recording of the two lines (voices/<voice>_hello / _story .mp3 + .json, ElevenLabs stock male voices); without one, Iris's.
 const P = "personas/";
 export const PERSONAS = [
@@ -8,8 +9,8 @@ export const PERSONAS = [
   { id: "meera", name: "Meera",     sub: "woman, 60s",              pron: "her", full: P + "persona_meera_hq.bin", small: P + "persona_meera_hq_small.bin" },
   { id: "nova",  name: "Nova",      sub: "android",                 pron: "it",  full: P + "persona_nova.bin",     small: P + "persona_nova_small.bin" },
   { id: "jun",   name: "Jun",       sub: "man, 30s",                pron: "him", full: P + "persona_jun_m.bin",   small: P + "persona_jun_m_small.bin", voice: "jun" },
-  { id: "sofia", name: "Sofia",     sub: "woman, late 20s",         pron: "her", full: P + "persona_sofia.bin",     small: P + "persona_sofia_small.bin" },
-  { id: "marcus", name: "Marcus",   sub: "man, early 30s",          pron: "him", full: P + "persona_marcus.bin",    small: P + "persona_marcus_small.bin", voice: "marcus" },
+  { id: "sofia", name: "Sofia",     sub: "woman, late 20s",         pron: "her", full: P + "persona_sofia.bin",     small: P + "persona_sofia_small.bin", ver: "v5" },
+  { id: "marcus", name: "Marcus",   sub: "man, early 30s",          pron: "him", full: P + "persona_marcus.bin",    small: P + "persona_marcus_small.bin", voice: "marcus", ver: "v4" },
 ];
 export const GRID = "grid";
 export const byId = id => PERSONAS.find(p => p.id === id) || null;

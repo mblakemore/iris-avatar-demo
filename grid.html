@@ -89,7 +89,7 @@ const cards = PERSONAS.map((p, i) => {
     <div class="meta"><div class="who"><a></a><span class="sub"></span></div><small></small></div>`;
   const link = el.querySelector("a"); link.textContent = p.name; link.href = "./" + (p.id === "iris" ? "" : "#" + p.id);
   link.title = p.name + " on the main page";
-  el.querySelector(".sub").textContent = p.sub;
+  el.querySelector(".sub").textContent = p.sub + (p.ver ? " · " + p.ver : "");
   $("grid").append(el);
   const c = { p, i, el, canvas: el.querySelector("canvas"), msg: el.querySelector(".msg"), stat: el.querySelector("small"), v: null, b: null, aud: null };
   const mark = () => { leader = i; for (const o of cards) if (o.b) o.b.pauseDirector(4); };
