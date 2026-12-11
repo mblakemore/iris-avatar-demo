@@ -25,12 +25,31 @@ export const STORY_MOOD = { valence: 0.35, arousal: 0.6, engagement: 0.85 };
 
 // each line: its audio, its character timings (lip sync) and the same text written with expression tags, as an LLM would write it
 // ([smile], [laugh], [concern], ...): the tags are stripped from the text and timed on its words. tour: the line has the guided tour's moves.
-export const lines = () => ({
-  hello: { audio: "sample.mp3", json: "sample.json",
-    tagged: "Hello, [smile] I'm Iris. Drag to turn my head, scroll to zoom, and click the button [brow] whenever you'd like to hear me speak. [smile]" },
-  // "Show me what you can do": a guided tour, each move timed on her words
-  story: { audio: "sample2.mp3", json: "sample2.json", mood: STORY_MOOD, tagged: "", tour: true },
-});
+// p: the persona (personas.js). One with a voice speaks its own recording of the same two lines (the greeting with its own name); the tour's
+// moves are timed on Iris's recording (ref) and moved onto the same words of the persona's (C.tmap, see timeMap).
+export const lines = (p) => {
+  const v = p && p.voice, name = v ? p.name : "Iris", dir = v ? `voices/${v}_` : null;
+  return {
+    hello: { audio: v ? dir + "hello.mp3" : "sample.mp3", json: v ? dir + "hello.json" : "sample.json",
+      tagged: `Hello, [smile] I'm ${name}. Drag to turn my head, scroll to zoom, and click the button [brow] whenever you'd like to hear me speak. [smile]` },
+    // "Show me what you can do": a guided tour, each move timed on her words
+    story: { audio: v ? dir + "story.mp3" : "sample2.mp3", json: v ? dir + "story.json" : "sample2.json", ref: v ? "sample2.json" : null,
+      mood: STORY_MOOD, tagged: "", tour: true },
+  };
+};
+
+// the same text in another voice: a map from a time in the reference recording (Iris's, which the tour's moves are timed on) to the time the
+// same character is spoken in this one. Null when the texts differ.
+export function timeMap(ref, timings) {
+  if (!ref || !timings || ref.length !== timings.length || ref.some((c, i) => c.char !== timings[i].char)) return null;
+  return t => {
+    if (t <= ref[0].start) return timings[0].start;
+    let lo = 0, hi = ref.length - 1;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (ref[m].start <= t) lo = m; else hi = m - 1; }
+    const r = ref[lo], q = timings[lo], d = r.end - r.start, f = d > 0 ? Math.min(1, (t - r.start) / d) : 0;
+    return q.start + f * (q.end - q.start);
+  };
+}
 
 // fetch a line's timings and audio once (C.ready): C.timings, C.cues (the tags anchored on the words), C.pcm / C.rate (for the head motion from
 // the voice's pitch) and, with wordsFromTimings, C.capWords (the caption's words)
@@ -41,6 +60,7 @@ export function loadLine(C, wordsFromTimings) {
     try { C.line = await (await fetch(C.json)).json(); } catch { C.line = null; }
     C.timings = C.line && C.line.timings;
     C.cues = []; if (C.timings) { const P = parseTags(C.tagged); if (P.text === C.line.text) C.cues = anchorCues(P.tags, C.timings); }
+    C.tmap = null; if (C.ref && C.timings) { try { C.tmap = timeMap((await (await fetch(C.ref)).json()).timings, C.timings); } catch {} }
     if (wordsFromTimings) {
       const words = C.timings ? wordsFromTimings(C.timings) : [], shown = C.line ? C.line.text.split(/\s+/) : [];
       C.capWords = shown.length === words.length ? shown : words.map(w => w.text);
@@ -79,13 +99,15 @@ export function createTour(ctl) {
     [31.3, () => ctl.blink()], [31.9, () => cue("smile", 0.6, 1.2)],                                       // "blink, slowly"
     [33.3, () => cue("warm", 1, 2.6)],                                                                     // "Thanks for watching!"
   ];
+  let T = steps.map(s => s[0]);
   return {
-    start(t0 = 0) { at = 0; while (at < steps.length && steps[at][0] <= t0) at++; },   // from clip time t0 (0 = the beginning); moves already past are skipped, not fired
+    // from clip time t0 (0 = the beginning); moves already past are skipped, not fired. map: the clip's timeMap when it is another voice's recording
+    start(t0 = 0, map = null) { T = steps.map(s => map ? map(s[0]) : s[0]); at = 0; while (at < T.length && T[at] <= t0) at++; },
     reset() { head.ty = 0; head.tp = 0; gazeAt = null; },                   // back to facing you (eased)
     // t: the clip's clock while the tour plays, else null (no moves fired; the head keeps easing to its targets)
     layer(t) {
       const now = performance.now(), dt = Math.min(0.1, (now - headT) / 1000), k = 1 - Math.exp(-dt / 0.28); headT = now;
-      if (t !== null && t !== undefined) { while (at < steps.length && t >= steps[at][0]) steps[at++][1](); }
+      if (t !== null && t !== undefined) { while (at < steps.length && t >= T[at]) steps[at++][1](); }
       head.y += (head.ty - head.y) * k; head.p += (head.tp - head.p) * k;
       return gazeAt ? { yawDeg: head.y, pitchDeg: head.p, gaze: gazeAt } : { yawDeg: head.y, pitchDeg: head.p };
     },

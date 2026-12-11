@@ -98,7 +98,7 @@ try {
   $("msg").hidden = true; $("dock").hidden = false;
 
   // the two recorded lines (sample.mp3 and the guided tour, sample2.mp3) and the tour's moves: tour.js, shared with the grid page
-  const CLIPS = lines();
+  let CLIPS = lines(first);
   await OpenIrisViewer.loadLexicon();
   const loadClip = k => loadLine(CLIPS[k], OpenIrisViewer.wordsFromTimings);
   await loadClip("hello"); loadClip("story");
@@ -153,7 +153,7 @@ try {
   const toggle = async (k = "hello") => {
     if (!a.paused || pending) { const same = playing === k; stop(); if (same) return; }
     const C = await loadClip(k);
-    use(C); playing = k; tour.start(); tourReset();
+    use(C); playing = k; tour.start(0, C.tmap); tourReset();
     clearTimeout(capDone.h); showCap();
     if (C.mood) b.setMood(C.mood);
     b.think();                                             // a short "thinking" beat: a glance away and an in-breath before she answers
@@ -217,13 +217,13 @@ try {
   $("reset").onclick = () => { from = null; pose({ yaw: 0, pitch: 0, zoom: HOME_ZOOM }, true, { easeS: 0.12 }); };   // eased, about half a second
 
   // ---- personas: picking one loads that persona's own model behind the current view and swaps it in. Speech, the tour, idle life and
-  // Reset view work the same (the voice and lines are Iris's).
+  // Reset view work the same. The lines are Iris's; the male personas speak them in their own voice (personas.js voice), the others in hers.
   const describe = p => {
     const iris = p.id === "iris", pron = p.pron;
     $("name").textContent = p.name;
     $("lead").textContent = iris ? "Generated from a single portrait." : `${p.name} is a fictional persona (${p.sub}).`;
     $("tech").textContent = iris ? "A 3D Gaussian-splat head and shoulders (about 124,000 Gaussians) with a learned rig: mouth shapes, eyes, brows, breathing and seven trained facial expressions. Driven by the speech's timings and rendered in real time in your browser with WebGL 2. No video and no server."
-      : "A 3D Gaussian-splat head and shoulders with a learned rig: mouth shapes, eyes, brows, breathing and trained facial expressions, rendered in real time in your browser with WebGL 2. The voice and lines are Iris's.";
+      : "A 3D Gaussian-splat head and shoulders with a learned rig: mouth shapes, eyes, brows, breathing and trained facial expressions, rendered in real time in your browser with WebGL 2. " + (p.voice ? "The lines are Iris's, in a stock ElevenLabs voice." : "The voice and lines are Iris's.");
     $("hint").textContent = `Drag to turn ${pron === "it" ? "its" : pron === "him" ? "his" : "her"} head · scroll or pinch to zoom`;
     $("c").setAttribute("aria-label", p.name + ", a 3D avatar. Drag to turn the head.");
     $("ver").textContent = iris ? "Iris model v25" : p.name + " model";
@@ -240,8 +240,10 @@ try {
     let nv = null;
     try { nv = await OpenIrisViewer.create(c, opts(modelOf(p))); }
     catch (e) { c.remove(); if (my === gen) { note("Could not load " + p.name + ": " + e.message, 8000); } return; }
+    const NC = lines(p); await loadLine(NC.hello, OpenIrisViewer.wordsFromTimings);   // the persona's own voice, if it has one
     if (my !== gen) { nv.destroy(); c.remove(); return; }
     if (b) b.destroy(); v.destroy(); old.remove(); c.removeAttribute("class"); c.id = "c";
+    CLIPS = NC; cur = null; loadClip("story");
     v = nv; bindCanvas(c); wire(); v.setPose({ ...base });
     describe(p); note("", 0);
   }
