@@ -9,7 +9,7 @@ export const PERSONAS = [
   { id: "meera", name: "Meera",     sub: "woman, 60s",              pron: "her", full: P + "persona_meera_hq.bin", small: P + "persona_meera_hq_small.bin" },
   { id: "nova",  name: "Nova",      sub: "android",                 pron: "it",  full: P + "persona_nova.bin",     small: P + "persona_nova_small.bin" },
   { id: "jun",   name: "Jun",       sub: "man, 30s",                pron: "him", full: P + "persona_jun_m.bin",   small: P + "persona_jun_m_small.bin", voice: "jun" },
-  { id: "sofia", name: "Sofia",     sub: "woman, late 20s",         pron: "her", full: P + "persona_sofia.bin",     small: P + "persona_sofia_small.bin", ver: "v5" },
+  { id: "sofia", name: "Sofia",     sub: "woman, late 20s",         pron: "her", full: P + "persona_sofia.bin",     small: P + "persona_sofia_small.bin", ver: "v7" },
   { id: "marcus", name: "Marcus",   sub: "man, early 30s",          pron: "him", full: P + "persona_marcus.bin",    small: P + "persona_marcus_small.bin", voice: "marcus", ver: "v4" },
 ];
 export const GRID = "grid";
