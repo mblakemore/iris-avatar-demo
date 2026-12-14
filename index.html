@@ -75,7 +75,7 @@ const fine = matchMedia("(pointer: fine)").matches;
 // the shoulders and the upper chest are in view. Reset view, the tour and persona switches come back to it; scroll / pinch zoom from it.
 const HOME_ZOOM = matchMedia("(max-width: 560px)").matches ? 1.55 : 1.45;    // phones (portrait): a bit farther still, the head stays large
 
-// the persona in the address: index.html#theo shows Theo; #grid (or the dropdown's last entry) opens the grid page
+// the persona in the address: index.html#sofia shows Sofia; #grid (or the dropdown's last entry) opens the grid page
 const fromHash = () => { const h = decodeURIComponent(location.hash.slice(1)).toLowerCase(); return h === GRID ? GRID : (byId(h) || PERSONAS[0]).id; };
 if (fromHash() === GRID) location.replace("grid.html");
 fillPicker($("who"), fromHash());
